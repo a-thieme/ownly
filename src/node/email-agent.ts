@@ -27,10 +27,7 @@ const required = (env: Env, key: string) => {
 };
 
 /** A bounded child, no shell, no raw child logs (bundles/WASM dumps contain secrets). */
-export async function fetchOwnly(
-  config: FetchConfig,
-  launch: typeof spawn = spawn,
-): Promise<unknown> {
+export async function fetchOwnly(config: FetchConfig): Promise<unknown> {
   await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
   const runDir = await mkdtemp(path.join(config.stateDir, '.email-export-'));
   const resultFile = path.join(runDir, 'result.json');
@@ -54,7 +51,7 @@ export async function fetchOwnly(
   if (env.OWNLY_SEED_KEYCHAIN) args.push('--seed-keychain', path.resolve(env.OWNLY_SEED_KEYCHAIN));
   try {
     await new Promise<void>((resolve, reject) => {
-      const child = launch(process.execPath, args, { env, stdio: 'ignore' });
+      const child = spawn(process.execPath, args, { env, stdio: 'ignore' });
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
       }, config.timeout);
@@ -78,15 +75,7 @@ export async function fetchOwnly(
   }
 }
 
-/** Dependencies are a unit-test seam, never CLI/environment executable overrides. */
-export async function runEmailAgent(
-  args: string[],
-  env: Env = process.env,
-  dependencies: {
-    fetch?: (config: FetchConfig) => Promise<unknown>;
-    now?: Date;
-  } = {},
-) {
+export async function runEmailAgent(args: string[], env: Env = process.env) {
   if (args.some((arg) => arg !== '--dry-run'))
     throw new Error('Only --dry-run and --help are supported');
   const dryRun = args.includes('--dry-run');
@@ -105,7 +94,7 @@ export async function runEmailAgent(
     agendaPath.split(/[\\/]/).some((part) => part === '..' || part === '.')
   )
     throw new Error('Invalid AGENDA_PATH; use a project-relative path');
-  const today = calendarDate(dependencies.now ?? new Date(), env.AGENDA_TIMEZONE ?? 'UTC');
+  const today = calendarDate(new Date(), env.AGENDA_TIMEZONE ?? 'UTC');
   let mail: MailConfig | undefined;
   if (!dryRun)
     mail = {
@@ -123,7 +112,7 @@ export async function runEmailAgent(
       },
     };
   if (mail) validateMail(mail);
-  const raw = await (dependencies.fetch ?? fetchOwnly)(config);
+  const raw = await fetchOwnly(config);
   if (!raw || typeof raw !== 'object') throw new Error('Invalid Ownly export result');
   const result = raw as { status?: string; outputDir?: string; files?: string[]; refresh?: string };
   if (
