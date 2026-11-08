@@ -13,6 +13,7 @@ export default defineConfig({
   },
   define: defines,
   build: {
+    outDir: 'dist/headless',
     lib: {
       name: 'headless',
       entry: ['src/node/headless.ts'],

@@ -4,9 +4,13 @@ export { getFileHandle, getDirectoryHandle } from './opfs-common.ts';
 import { importWorker, transfer } from 'webworker-typed';
 import type MyWorker from './opfs-worker.ts';
 
-const worker = importWorker<typeof MyWorker>(
-  new Worker(new URL('./opfs-worker.ts', import.meta.url), { type: 'module' }),
-);
+// Only Safari's fallback needs a worker; Node uses createWritable().
+let worker: ReturnType<typeof importWorker<typeof MyWorker>> | undefined;
+function getWorker() {
+  return (worker ??= importWorker<typeof MyWorker>(
+    new Worker(new URL('./opfs-worker.ts', import.meta.url), { type: 'module' }),
+  ));
+}
 
 /**
  * Write to a file and close it
@@ -32,7 +36,7 @@ export async function writeContents(
 
   // FileSystemFileHandle should be clonable but that is not the case on Safari
   // Our only option is to ask downstream to provide a path to the file :(
-  return await worker.writeContents(path, transfer(content.buffer));
+  return await getWorker().writeContents(path, transfer(content.buffer));
 }
 
 /**

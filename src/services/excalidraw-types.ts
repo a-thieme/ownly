@@ -1,5 +1,8 @@
 import type * as Y from 'yjs';
-import { hashElementsVersion } from '@excalidraw/excalidraw';
+// Excalidraw 0.18's djb2 version hash, kept local so serializers do not
+// import the browser editor. This preserves the existing export contract.
+const hashElementsVersion = (elements: readonly ExcalidrawElement[]): number =>
+  elements.reduce((hash, element) => (hash * 33 + element.versionNonce) | 0, 5381) >>> 0;
 import type { ExcalidrawElement, Theme } from '@excalidraw/excalidraw/element/types';
 import type { AppState, BinaryFileData, BinaryFiles } from '@excalidraw/excalidraw/types';
 import type { ImportedDataState } from '@excalidraw/excalidraw/data/types';
