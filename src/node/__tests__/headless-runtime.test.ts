@@ -54,9 +54,26 @@ for (const target of ['source', 'bundle']) {
       wksp.sosRequest = async () => {
         throw new Error('no peer');
       };
-      await assert.rejects(syncProject(wksp as never, options, root), /no peer/);
-      await assert.rejects(readFile(options.resultFile), /ENOENT/);
-      wksp.sosRequest = async () => {};
+      const unavailable = await syncProject(wksp as never, options, root);
+      assert.equal(unavailable.refresh, 'unacknowledged');
+      assert.deepEqual(calls, ['open', 'refresh', 'drain', 'open', 'drain']);
+      assert.equal(
+        JSON.parse(await readFile(options.resultFile, 'utf8')).refresh,
+        'unacknowledged',
+      );
+      await rm(options.resultFile);
+      // A peer timeout is also best-effort, but still precedes the normal drain.
+      wksp.sosRequest = async () => new Promise<void>(() => {});
+      const timedOut = await syncProject(wksp as never, options, root);
+      assert.equal(timedOut.refresh, 'unacknowledged');
+      await rm(options.resultFile);
+      const notRequested = await syncProject(wksp as never, { ...options, refresh: false }, root);
+      assert.equal(notRequested.refresh, 'not-requested');
+      await rm(options.resultFile);
+      wksp.sosRequest = async () => {
+        throw new Error('no peer');
+      };
+      // Even with an existing disk file, incomplete provider state must fail.
       proj.provider.needsSync = async () => 1;
       await assert.rejects(syncProject(wksp as never, options, root), /drain/);
       await assert.rejects(readFile(options.resultFile), /ENOENT/);

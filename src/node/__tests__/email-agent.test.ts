@@ -47,9 +47,11 @@ test('rejects unsafe or invalid configuration before fetching', async () => {
   assert.equal(called, false);
 });
 
-for (const target of ['source', 'bundle']) {
+for (const [target, refresh] of ['source', 'bundle'].flatMap((target) =>
+  ['acknowledged', 'unacknowledged', 'not-requested'].map((refresh) => [target, refresh] as const),
+)) {
   // Only Ownly I/O is replaced. Real selection/rendering/SMTP run end-to-end.
-  test(`normal ${target} orchestration fetches and sends without a preview gate`, async () => {
+  test(`normal ${target} orchestration fetches and sends with ${refresh} refresh`, async () => {
     const api =
       target === 'source'
         ? await import('../email-agent')
@@ -90,7 +92,7 @@ for (const target of ['source', 'bundle']) {
     let fetched = 0;
     const fetch = async () => {
       fetched++;
-      return { status: 'complete', outputDir: dir, files: ['agenda.md'], refresh: 'acknowledged' };
+      return { status: 'complete', outputDir: dir, files: ['agenda.md'], refresh };
     };
     try {
       const result = await api.runEmailAgent([], env, {
@@ -99,6 +101,7 @@ for (const target of ['source', 'bundle']) {
       });
       assert.equal(fetched, 1);
       assert.equal(result.status, 'sent');
+      assert.equal(result.refresh, refresh);
       assert.equal(result.outputPath, agenda);
       assert.deepEqual(result.dates, ['2026-10-16']);
       assert.equal(messages.length, 1);
@@ -106,6 +109,7 @@ for (const target of ['source', 'bundle']) {
       assert.doesNotMatch(messages[0]!, /stale/);
       const dry = await api.runEmailAgent(['--dry-run'], env, { fetch });
       assert.equal(dry.status, 'dry-run');
+      assert.equal(dry.refresh, refresh);
       assert.equal(messages.length, 1);
       await assert.rejects(
         api.runEmailAgent([], env, {
@@ -116,15 +120,21 @@ for (const target of ['source', 'bundle']) {
         /fetch failed/,
       );
       for (const bad of [
-        { status: 'empty', outputDir: dir, files: ['agenda.md'], refresh: 'acknowledged' },
-        { status: 'complete', outputDir: dir, files: [], refresh: 'acknowledged' },
+        { status: 'empty', outputDir: dir, files: ['agenda.md'], refresh },
+        { status: 'complete', outputDir: dir, files: [], refresh },
         { status: 'complete', outputDir: dir, files: ['agenda.md'], refresh: 'none' },
       ])
         await assert.rejects(
           api.runEmailAgent([], env, { fetch: async () => bad }),
           /export|agenda|refresh/i,
         );
-      assert.equal(messages.length, 1, 'no cached send after failed fetch/contract');
+      await writeFile(agenda, '   ');
+      await assert.rejects(api.runEmailAgent([], env, { fetch }), /Agenda is empty/);
+      assert.equal(
+        messages.length,
+        1,
+        'no cached send after failed fetch/contract or empty agenda',
+      );
     } finally {
       await new Promise<void>((resolve) => smtp.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });

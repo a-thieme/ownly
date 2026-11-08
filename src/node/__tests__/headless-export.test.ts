@@ -9,7 +9,7 @@ import ts from 'typescript';
 const sourcePath = new URL('../headless.ts', import.meta.url);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
-test('headless opens subscriptions then awaits outgoing SOS before drain/export; failures stop export', async () => {
+test('headless opens subscriptions then attempts bounded outgoing SOS before drain/export', async () => {
   const source = await readFile(sourcePath, 'utf8');
   const start = source.indexOf('// --- Refresh before export');
   const end = source.indexOf('// --- Drain after refresh', start);
@@ -17,13 +17,10 @@ test('headless opens subscriptions then awaits outgoing SOS before drain/export;
   const opened = source.lastIndexOf('await waitForProject(', start);
   assert.ok(opened >= 0 && opened < start);
   assert.ok(end < source.indexOf('waitForDrain(proj, options, projDir)', end));
-  const block = source.slice(start, end);
-  const run = new AsyncFunction(
-    'options',
-    'wksp',
-    'withTimeout',
-    block + '; return refreshAcknowledged;',
-  );
+  const block = ts.transpileModule(source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const run = new AsyncFunction('options', 'wksp', 'withTimeout', block + '; return refresh;');
   let calls = 0;
   const timeout = async (promise: Promise<unknown>) => promise;
   assert.equal(
@@ -36,11 +33,11 @@ test('headless opens subscriptions then awaits outgoing SOS before drain/export;
       },
       timeout,
     ),
-    true,
+    'acknowledged',
   );
   assert.equal(calls, 1);
-  await assert.rejects(
-    run(
+  assert.equal(
+    await run(
       { refresh: true, timeout: 100 },
       {
         sosRequest: async () => {
@@ -49,9 +46,29 @@ test('headless opens subscriptions then awaits outgoing SOS before drain/export;
       },
       timeout,
     ),
-    /no peers/,
+    'unacknowledged',
   );
-  assert.equal(await run({ refresh: false }, {}, timeout), false);
+  assert.equal(await run({ refresh: false }, {}, timeout), 'not-requested');
+  for (const requested of [100, 120_000]) {
+    const budget = Math.min(requested, 5_000);
+    const budgets: number[] = [];
+    assert.equal(
+      await run(
+        { refresh: true, timeout: requested },
+        {
+          sosRequest: async (ms: number) => {
+            budgets.push(ms);
+          },
+        },
+        async (promise: Promise<unknown>, ms: number) => {
+          budgets.push(ms);
+          return promise;
+        },
+      ),
+      'acknowledged',
+    );
+    assert.deepEqual(budgets, [budget, budget]);
+  }
 });
 
 test('startup ensures a regular identity before importing a fast-join identity', async () => {
@@ -107,7 +124,7 @@ test('headless success result gives exact export root and live file list', async
       'projDir',
       'proj',
       'resultStatus',
-      'refreshAcknowledged',
+      'refresh',
       block,
     );
     await run(
@@ -116,7 +133,7 @@ test('headless success result gives exact export root and live file list', async
       dir,
       { getFileList: () => [{ path: '/agenda.md' }] },
       'complete',
-      true,
+      'acknowledged',
     );
     assert.deepEqual(JSON.parse(await readFile(resultFile, 'utf8')), {
       status: 'complete',

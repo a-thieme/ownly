@@ -121,10 +121,16 @@ export async function syncProject(wksp: Workspace, options: SyncOptions, filesRo
     throw new Error('Project export root escapes storage');
   fs.mkdirSync(projDir, { recursive: true });
   // --- Refresh before export ---------------------------------------
-  let refreshAcknowledged = false;
+  let refresh: 'acknowledged' | 'unacknowledged' | 'not-requested' = 'not-requested';
   if (options.refresh) {
-    await withTimeout(wksp.sosRequest(options.timeout), options.timeout, 'peer refresh');
-    refreshAcknowledged = true;
+    const budget = Math.min(options.timeout, 5_000);
+    refresh = 'unacknowledged';
+    try {
+      await withTimeout(wksp.sosRequest(budget), budget, 'peer refresh');
+      refresh = 'acknowledged';
+    } catch {
+      // An unavailable peer does not invalidate complete, locally available data.
+    }
   }
   // --- Drain after refresh -----------------------------------------
   await withTimeout(waitForDrain(proj, options, projDir), options.timeout, 'project drain');
@@ -137,13 +143,13 @@ export async function syncProject(wksp: Workspace, options: SyncOptions, filesRo
         status: resultStatus,
         outputDir: projDir,
         files: proj.getFileList().map((f: { path: string }) => f.path.replace(/^\/+/, '')),
-        refresh: refreshAcknowledged ? 'acknowledged' : 'not-requested',
+        refresh,
       }),
       { mode: 0o600, flag: 'wx' },
     );
   }
   // --- Export result end -------------------------------------------
-  return { status: resultStatus, outputDir: projDir };
+  return { status: resultStatus, outputDir: projDir, refresh };
 }
 
 const HELP = `Ownly headless project consumer (Node 23+)
@@ -153,10 +159,12 @@ Also accepts the original positional <workspace> <project> arguments.
 --seed-keychain <dir>   Copy existing certificate/key inputs before boot
 --psk <hex>            Join with 32-byte PSK (or OWNLY_PSK_HEX)
 --bundle <base64url>   Import existing fast-join bundle (or OWNLY_FAST_JOIN_BUNDLE)
---timeout <ms>         Setup/refresh/drain deadline per phase (default: 120000)
---refresh              Await an outgoing peer refresh before draining
+--timeout <ms>         Setup/drain deadline per phase (default: 120000)
+--refresh              Best-effort outgoing SOS before drain (at most 5000 ms)
 --result-file <path>   Write private success-only JSON export contract
 --help                 Show help
+Refresh reports acknowledged, unacknowledged or not-requested; no ack is required.
+Complete available data is required, not proof of globally latest peer state.
 No creation, publishing, certificate issuance or invitation generation is performed.`;
 
 async function main(args: string[]) {

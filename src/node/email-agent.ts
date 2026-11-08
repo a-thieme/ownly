@@ -128,11 +128,11 @@ export async function runEmailAgent(
   const result = raw as { status?: string; outputDir?: string; files?: string[]; refresh?: string };
   if (
     result.status !== 'complete' ||
-    result.refresh !== 'acknowledged' ||
+    !['acknowledged', 'unacknowledged', 'not-requested'].includes(result.refresh ?? '') ||
     !result.outputDir ||
     !Array.isArray(result.files)
   ) {
-    throw new Error('Ownly export incomplete or refresh not acknowledged; no email sent');
+    throw new Error('Ownly export incomplete or invalid refresh status; no email sent');
   }
   if (!result.files.includes(agendaPath))
     throw new Error('Configured agenda absent from exported project');
@@ -146,6 +146,7 @@ export async function runEmailAgent(
   if (dryRun) {
     return {
       status: 'dry-run' as const,
+      refresh: result.refresh,
       outputPath,
       dates: selection.dates,
       staleFallback: selection.staleFallback,
@@ -154,7 +155,13 @@ export async function runEmailAgent(
     };
   }
   const sent = await sendAgenda(selection.markdown, mail!);
-  return { ...sent, outputPath, dates: selection.dates, staleFallback: selection.staleFallback };
+  return {
+    ...sent,
+    outputPath,
+    dates: selection.dates,
+    staleFallback: selection.staleFallback,
+    refresh: result.refresh,
+  };
 }
 
 const HELP = `Ownly agenda email agent — fetch, select, render and SEND by default.
@@ -165,7 +172,9 @@ Optional: EMAIL_SUBJECT, AGENDA_TIMEZONE (UTC), OWNLY_TIMEOUT_MS (180000),
 OWNLY_FAST_JOIN_BUNDLE, OWNLY_PSK_HEX, OWNLY_SEED_KEYCHAIN,
 SMTP_PORT (465), SMTP_SECURITY (tls|starttls|plain), SMTP_USER, SMTP_PASS.
 --dry-run fetches and prints selected Markdown without opening SMTP.
-A refresh acknowledgement/drain is not proof of globally latest peer state.`;
+Peer refresh is best-effort (at most 5000 ms); complete available agenda data is required.
+EMAIL RESULT reports refresh=acknowledged|unacknowledged|not-requested.
+Refresh/drain is not proof of globally latest peer state.`;
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.slice(2).includes('--help')) console.log(HELP);
@@ -181,6 +190,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
               outputPath: result.outputPath,
               dates: result.dates,
               staleFallback: result.staleFallback,
+              refresh: result.refresh,
             }),
         );
       })
