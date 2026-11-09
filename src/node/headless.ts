@@ -218,7 +218,7 @@ async function main(args: string[]) {
     values.get('--state-dir') ?? './ownly-state',
     seed && path.resolve(seed),
   );
-  await ensureTestbedCertificate(ndn.api, process.env, timeout);
+  await ensureTestbedCertificate(ndn.api);
   // Upstream ownership checks require a regular identity even with fast join.
   const identities = await ndn.api.list_identity_keys();
   if (!identities.local.length) await ndn.api.generate_identity_key();
