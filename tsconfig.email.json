@@ -1,4 +1,0 @@
-{
-  "extends": "./tsconfig.headless.json",
-  "include": ["src/node/email-agent.ts", "src/node/agenda-sending.ts"]
-}

@@ -1,6 +1,6 @@
 import type * as Y from 'yjs';
-// Excalidraw 0.18's djb2 version hash, kept local so serializers do not
-// import the browser editor. This preserves the existing export contract.
+// Keep Excalidraw 0.18's version hash local: importing the browser editor
+// initializes DOM globals that are unavailable in headless Node.
 const hashElementsVersion = (elements: readonly ExcalidrawElement[]): number =>
   elements.reduce((hash, element) => (hash * 33 + element.versionNonce) | 0, 5381) >>> 0;
 import type { ExcalidrawElement, Theme } from '@excalidraw/excalidraw/element/types';

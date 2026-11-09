@@ -1,29 +1,3 @@
-/**
- * Agenda template/selection adapted from noti-agent.
- *
- * MIT License
- *
- * Copyright (c) 2025 the noti-agent authors
- * Copyright 2025 Varun Patil (Ownly — portions reimplemented in this project)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- */
 import nodemailer from 'nodemailer';
 import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
@@ -78,11 +52,6 @@ export async function sendAgenda(markdown: string, config: MailConfig) {
     requireTLS: smtp.security === 'starttls',
     ignoreTLS: smtp.security === 'plain',
     auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
-    connectionTimeout: 30_000,
-    greetingTimeout: 30_000,
-    socketTimeout: 30_000,
-    logger: false,
-    debug: false,
   });
   try {
     const info = await transport.sendMail({
@@ -106,12 +75,7 @@ export async function sendAgenda(markdown: string, config: MailConfig) {
 }
 
 export function renderAgenda(markdown: string): string {
-  const content = sanitizeHtml(marked.parse(markdown, { async: false }), {
-    allowedTags: sanitizeHtml.defaults.allowedTags,
-    allowedAttributes: { a: ['href', 'title'], th: ['align'], td: ['align'] },
-    allowedSchemes: ['https', 'http', 'mailto'],
-    allowProtocolRelative: false,
-  });
+  const content = sanitizeHtml(marked.parse(markdown, { async: false }));
   return `<!doctype html><html><head><meta charset="utf-8"></head><body style="font-family:Arial,sans-serif;line-height:1.5;max-width:800px;margin:auto;padding:24px"><p>This is a reminder of the upcoming NDN call using Zoom <a href="https://arizona.zoom.us/j/82909523174?pwd=bEc2VXk4M3ZrdC95SGlxUHVzRVFyUT09">https://arizona.zoom.us/j/82909523174?pwd=bEc2VXk4M3ZrdC95SGlxUHVzRVFyUT09</a><br>The current call time is every Friday 09:00-11:00 Pacific Time.</p><hr><main>${content}</main></body></html>`;
 }
 
@@ -141,34 +105,24 @@ export function selectAgenda(markdown: string, today: string) {
   const day = parseDay(today);
   day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7) - 7);
   const cutoff = day.toISOString().slice(0, 10);
-  // Mask fenced code without changing offsets into the original Markdown.
-  let fence = '';
-  const visible = markdown
-    .split('\n')
-    .map((line) => {
-      const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (fence) {
-        if (
-          marker &&
-          marker[1]![0] === fence[0] &&
-          marker[1]!.length >= fence.length &&
-          !marker[2]!.trim()
-        )
-          fence = '';
-        return ' '.repeat(line.length);
-      }
-      if (marker) {
-        fence = marker[1]!;
-        return ' '.repeat(line.length);
-      }
-      return line;
-    })
-    .join('\n');
-  const headings = [...visible.matchAll(/^##[ \t]+(\d{4}-\d{2}-\d{2})\b.*$/gm)];
-  headings.forEach((h) => parseDay(h[1]!));
-  const sections = headings.map((h, i) => ({
-    date: h[1]!,
-    text: markdown.slice(h.index!, headings[i + 1]?.index ?? markdown.length).trimEnd(),
+  markdown = markdown.replace(/\r\n?|\n/g, '\n');
+  let offset = 0;
+  const headings: { date: string; index: number }[] = [];
+  for (const token of marked.lexer(markdown)) {
+    const index = markdown.indexOf(token.raw, offset);
+    offset = index + token.raw.length;
+    const date =
+      token.type === 'heading' && token.depth === 2
+        ? token.text.match(/^(\d{4}-\d{2}-\d{2})\b/)?.[1]
+        : undefined;
+    if (date) {
+      parseDay(date);
+      headings.push({ date, index });
+    }
+  }
+  const sections = headings.map((heading, i) => ({
+    date: heading.date,
+    text: markdown.slice(heading.index, headings[i + 1]?.index ?? markdown.length).trimEnd(),
   }));
   let selected = sections.filter((s) => s.date >= cutoff);
   const staleFallback = sections.length > 0 && selected.length === 0;

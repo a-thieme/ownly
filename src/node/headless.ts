@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { NodeStatsDb } from '../services/database/stats_node';
 import { NodeProjDb } from '../services/database/proj_db_node';
 import { NodeBootStateDb } from '../services/database/boot_db_node';
@@ -20,7 +21,7 @@ export type SyncOptions = {
   proj: string;
   timeout: number;
   refresh: boolean;
-  resultFile: string | null;
+  agenda?: string;
 };
 
 function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
@@ -78,49 +79,24 @@ async function waitForProject(wksp: Workspace, projName: string, timeout: number
   throw new Error(`Project ${projName} did not appear within ${timeout} ms`);
 }
 
-/** Drain only succeeds when every known non-directory file has remote content
- * and an on-disk copy that the production provider considers current. */
-async function waitForDrain(proj: WorkspaceProj, options: SyncOptions, projDir: string) {
-  const provider = (
-    proj as unknown as {
-      provider: { needsSync(uuid: string, mtime: number): Promise<number | null> };
-    }
-  ).provider;
-  const deadline = Date.now() + options.timeout;
+/** Wait for available document state without writing an agenda export to disk. */
+async function readAgenda(proj: WorkspaceProj, agenda: string, timeout: number) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    await proj.syncFs({ useProjectName: true });
-    const files = proj.getFileList().filter((file) => !file.path.endsWith('/'));
-    let current = files.length > 0;
-    for (const file of files) {
-      if ((await provider.needsSync(file.uuid, -1)) === null) {
-        current = false;
-        break;
-      }
-      const filename = path.resolve(projDir, file.path.replace(/^\/+/, ''));
-      if (!filename.startsWith(projDir + path.sep)) throw new Error('Export path escapes project');
-      try {
-        if ((await provider.needsSync(file.uuid, fs.statSync(filename).mtimeMs)) !== null)
-          current = false;
-      } catch {
-        current = false;
-      }
+    const meta = proj.getFileMeta(agenda);
+    if (meta) {
+      const content = await proj.exportFile(meta.path);
+      const markdown = content && new TextDecoder().decode(content);
+      if (markdown?.trim()) return markdown;
     }
-    if (current) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Project drain incomplete or empty; no success result written');
+  throw new Error('Agenda unavailable or empty; no email sent');
 }
 
 export async function syncProject(wksp: Workspace, options: SyncOptions, filesRoot: string) {
   const proj = await waitForProject(wksp, options.proj, options.timeout);
-  const projDir = path.resolve(
-    filesRoot,
-    proj.getFsBasePath({ useProjectName: true }).replace(/^\/+/, ''),
-  );
-  if (!projDir.startsWith(path.resolve(filesRoot) + path.sep))
-    throw new Error('Project export root escapes storage');
-  fs.mkdirSync(projDir, { recursive: true });
-  // --- Refresh before export ---------------------------------------
+
   let refresh: 'acknowledged' | 'unacknowledged' | 'not-requested' = 'not-requested';
   if (options.refresh) {
     const budget = Math.min(options.timeout, 5_000);
@@ -132,24 +108,28 @@ export async function syncProject(wksp: Workspace, options: SyncOptions, filesRo
       // An unavailable peer does not invalidate complete, locally available data.
     }
   }
-  // --- Drain after refresh -----------------------------------------
-  await withTimeout(waitForDrain(proj, options, projDir), options.timeout, 'project drain');
-  const resultStatus = 'complete';
-  // --- Machine-readable export -------------------------------------
-  if (options.resultFile) {
-    fs.writeFileSync(
-      options.resultFile,
-      JSON.stringify({
-        status: resultStatus,
-        outputDir: projDir,
-        files: proj.getFileList().map((f: { path: string }) => f.path.replace(/^\/+/, '')),
-        refresh,
-      }),
-      { mode: 0o600, flag: 'wx' },
+  if (options.agenda) {
+    const markdown = await withTimeout(
+      readAgenda(proj, options.agenda, options.timeout),
+      options.timeout,
+      'agenda fetch',
     );
+    if (!process.send) throw new Error('--agenda requires an IPC parent');
+    await new Promise<void>((resolve, reject) => {
+      process.send!({ markdown, refresh }, (error: Error | null) =>
+        error ? reject(error) : resolve(),
+      );
+    });
+    return { refresh };
   }
-  // --- Export result end -------------------------------------------
-  return { status: resultStatus, outputDir: projDir, refresh };
+  await withTimeout(proj.syncFs({ useProjectName: true }), options.timeout, 'project export');
+  return {
+    outputDir: path.resolve(
+      filesRoot,
+      proj.getFsBasePath({ useProjectName: true }).replace(/^\/+/, ''),
+    ),
+    refresh,
+  };
 }
 
 const HELP = `Ownly headless project consumer (Node 23+)
@@ -161,7 +141,7 @@ Also accepts the original positional <workspace> <project> arguments.
 --bundle <base64url>   Import existing fast-join bundle (or OWNLY_FAST_JOIN_BUNDLE)
 --timeout <ms>         Setup/drain deadline per phase (default: 120000)
 --refresh              Best-effort outgoing SOS before drain (at most 5000 ms)
---result-file <path>   Write private success-only JSON export contract
+--agenda <path>        Return agenda contents to an email-agent IPC parent instead of exporting
 --help                 Show help
 OWNLY_NDNCERT_DOMAIN enables Cloudflare DNS enrollment if no valid testbed key exists.
 Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID; valid seeded keys skip enrollment.
@@ -170,52 +150,38 @@ Complete available data is required, not proof of globally latest peer state.
 No creation, publishing or invitation generation is performed.`;
 
 async function main(args: string[]) {
-  if (args.includes('--help')) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      wksp: { type: 'string' },
+      proj: { type: 'string' },
+      'state-dir': { type: 'string' },
+      'seed-keychain': { type: 'string' },
+      psk: { type: 'string' },
+      bundle: { type: 'string' },
+      timeout: { type: 'string', default: '120000' },
+      agenda: { type: 'string' },
+      refresh: { type: 'boolean', default: false },
+      help: { type: 'boolean' },
+    },
+  });
+  if (values.help) {
     console.log(HELP);
     return;
   }
-  const values = new Map<string, string>();
-  const positional: string[] = [];
-  let refresh = false;
-  const allowed = [
-    '--wksp',
-    '--proj',
-    '--state-dir',
-    '--seed-keychain',
-    '--psk',
-    '--bundle',
-    '--timeout',
-    '--result-file',
-  ];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--refresh') {
-      refresh = true;
-      continue;
-    }
-    if (!arg.startsWith('-')) {
-      positional.push(arg);
-      continue;
-    }
-    if (!allowed.includes(arg)) throw new Error(`Unknown argument: ${arg}`);
-    const value = args[++i];
-    if (!value || value.startsWith('--')) throw new Error(`${arg} requires a value`);
-    values.set(arg, value);
-  }
-  const bundleText = values.get('--bundle') ?? process.env.OWNLY_FAST_JOIN_BUNDLE;
+  if (positionals.length > 2) throw new Error('Expected at most workspace and project positionals');
+  const bundleText = values.bundle ?? process.env.OWNLY_FAST_JOIN_BUNDLE;
   const bundle = bundleText ? parseFastJoinBundle(bundleText) : null;
-  const wkspName = values.get('--wksp') ?? positional[0] ?? bundle?.wksp;
-  const proj = values.get('--proj') ?? positional[1];
-  const timeout = Number(values.get('--timeout') ?? 120_000);
+  const wkspName = values.wksp ?? positionals[0] ?? bundle?.wksp;
+  const proj = values.proj ?? positionals[1];
+  const timeout = Number(values.timeout);
   if (!wkspName || !proj) throw new Error('Workspace and project are required');
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647)
     throw new Error('Invalid --timeout');
-  const resultFile = values.has('--result-file')
-    ? path.resolve(values.get('--result-file')!)
-    : null;
-  const seed = values.get('--seed-keychain');
+  const seed = values['seed-keychain'];
   const files = await bootHeadless(
-    values.get('--state-dir') ?? './ownly-state',
+    values['state-dir'] ?? './ownly-state',
     seed && path.resolve(seed),
   );
   await ensureTestbedCertificate(ndn.api);
@@ -231,7 +197,7 @@ async function main(args: string[]) {
     );
   let finalName = wkspName;
   if (!existing || existing.revoked) {
-    const pskText = values.get('--psk') ?? process.env.OWNLY_PSK_HEX ?? bundle?.psk;
+    const pskText = values.psk ?? process.env.OWNLY_PSK_HEX ?? bundle?.psk;
     if (!pskText || !/^[0-9a-fA-F]{64}$/.test(pskText))
       throw new Error('Joining requires a 32-byte PSK (64 hex characters)');
     finalName = await withTimeout(
@@ -245,7 +211,11 @@ async function main(args: string[]) {
     timeout,
     'workspace setup',
   );
-  const result = await syncProject(wksp, { proj, timeout, refresh, resultFile }, files);
+  const result = await syncProject(
+    wksp,
+    { proj, timeout, refresh: values.refresh, agenda: values.agenda },
+    files,
+  );
   console.log('HEADLESS RESULT: ' + JSON.stringify(result));
 }
 
