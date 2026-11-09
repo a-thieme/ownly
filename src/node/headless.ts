@@ -94,20 +94,23 @@ async function readAgenda(proj: WorkspaceProj, agenda: string, timeout: number) 
   throw new Error('Agenda unavailable or empty; no email sent');
 }
 
-export async function syncProject(wksp: Workspace, options: SyncOptions, filesRoot: string) {
-  const proj = await waitForProject(wksp, options.proj, options.timeout);
-
-  let refresh: 'acknowledged' | 'unacknowledged' | 'not-requested' = 'not-requested';
-  if (options.refresh) {
-    const budget = Math.min(options.timeout, 5_000);
-    refresh = 'unacknowledged';
-    try {
-      await withTimeout(wksp.sosRequest(budget), budget, 'peer refresh');
-      refresh = 'acknowledged';
-    } catch {
-      // An unavailable peer does not invalidate complete, locally available data.
-    }
+async function refreshWorkspace(wksp: Workspace, timeout: number) {
+  const budget = Math.min(timeout, 5_000);
+  try {
+    await withTimeout(wksp.sosRequest(budget), budget, 'peer refresh');
+    return 'acknowledged' as const;
+  } catch {
+    // An unavailable peer does not invalidate locally available data.
+    return 'unacknowledged' as const;
   }
+}
+
+export async function syncProject(wksp: Workspace, options: SyncOptions, filesRoot: string) {
+  if (options.refresh && !wksp.proj.getProjects().some((proj) => proj.name === options.proj))
+    await refreshWorkspace(wksp, options.timeout);
+  const proj = await waitForProject(wksp, options.proj, options.timeout);
+  // Subscribe to the project before asking peers to republish its documents.
+  const refresh = options.refresh ? await refreshWorkspace(wksp, options.timeout) : 'not-requested';
   if (options.agenda) {
     const markdown = await withTimeout(
       readAgenda(proj, options.agenda, options.timeout),
@@ -122,7 +125,15 @@ export async function syncProject(wksp: Workspace, options: SyncOptions, filesRo
     });
     return { refresh };
   }
-  await withTimeout(proj.syncFs({ useProjectName: true }), options.timeout, 'project export');
+  await withTimeout(
+    (async () => {
+      const files = await proj.waitForAvailableFiles(options.timeout);
+      // A partial local list must never delete exports that it has not learned about.
+      for (const file of files) await proj.syncFs({ path: file.path, useProjectName: true });
+    })(),
+    options.timeout,
+    'project export',
+  );
   return {
     outputDir: path.resolve(
       filesRoot,

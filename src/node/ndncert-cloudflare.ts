@@ -29,7 +29,8 @@ export async function ensureTestbedCertificate(
     throw new Error('DNS enrollment requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID');
   const client = new Cloudflare({ apiToken: env.CLOUDFLARE_API_TOKEN });
   const zone = { zone_id: env.CLOUDFLARE_ZONE_ID };
-  const resolver = new Resolver();
+  const resolver = new Resolver({ timeout: 2_000, tries: 1 });
+  let deadline = 0;
   let recordId: string | undefined;
   let callbackError: Error | undefined;
   try {
@@ -48,13 +49,16 @@ export async function ensureTestbedCertificate(
             ttl: 60,
           });
           recordId = record.id;
+          // Fail normally while there is still time to delete the challenge record.
+          deadline = Date.now() + 30_000;
         }
         if (status === 'wrong-record') await delay(2_000);
-        while (true) {
+        while (Date.now() < deadline) {
           const answers = await resolver.resolveTxt(name).catch(() => []);
           if (answers.some((chunks) => chunks.join('') === content)) return 'ready';
           await delay(2_000);
         }
+        throw new Error('DNS challenge propagation timed out');
       } catch (error) {
         // The WASM bridge replaces callback rejection with an empty confirmation.
         callbackError ??= safeError(error);
