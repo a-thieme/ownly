@@ -15,6 +15,7 @@ import type { WorkspaceProj } from '../services/workspace-proj';
 import { parseFastJoinBundle } from '../services/fast-join';
 import * as utils from '../utils';
 import { installSyncFs } from './sync-fs';
+import { ensureTestbedCertificate } from './ndncert-cloudflare';
 
 export type SyncOptions = {
   proj: string;
@@ -163,9 +164,11 @@ Also accepts the original positional <workspace> <project> arguments.
 --refresh              Best-effort outgoing SOS before drain (at most 5000 ms)
 --result-file <path>   Write private success-only JSON export contract
 --help                 Show help
+OWNLY_NDNCERT_DOMAIN enables Cloudflare DNS enrollment if no valid testbed key exists.
+Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID; valid seeded keys skip enrollment.
 Refresh reports acknowledged, unacknowledged or not-requested; no ack is required.
 Complete available data is required, not proof of globally latest peer state.
-No creation, publishing, certificate issuance or invitation generation is performed.`;
+No creation, publishing or invitation generation is performed.`;
 
 async function main(args: string[]) {
   if (args.includes('--help')) {
@@ -216,16 +219,17 @@ async function main(args: string[]) {
     values.get('--state-dir') ?? './ownly-state',
     seed && path.resolve(seed),
   );
+  await ensureTestbedCertificate(ndn.api, process.env, timeout);
   // Upstream ownership checks require a regular identity even with fast join.
   const identities = await ndn.api.list_identity_keys();
   if (!identities.local.length) await ndn.api.generate_identity_key();
-  if (bundle)
+  const existing = await _o.stats.get(wkspName);
+  if (bundle && (!existing || existing.revoked || !existing.dsk))
     await ndn.api.import_fast_join_identity(
       bundle.ephemeralSecret,
       bundle.ephemeralCert,
       bundle.ownerCert,
     );
-  const existing = await _o.stats.get(wkspName);
   let finalName = wkspName;
   if (!existing || existing.revoked) {
     const pskText = values.get('--psk') ?? process.env.OWNLY_PSK_HEX ?? bundle?.psk;
