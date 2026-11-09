@@ -1,4 +1,6 @@
+import Cloudflare from 'cloudflare';
 import { Resolver } from 'node:dns/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 
 type EnrollmentApi = {
   has_testbed_key(): Promise<boolean>;
@@ -23,6 +25,13 @@ async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promi
   }
 }
 
+// SDK errors include response bodies; report status without leaking credentials.
+function safeError(error: unknown): Error {
+  if (error instanceof Cloudflare.APIError)
+    return new Error(`Cloudflare request failed${error.status ? ` (HTTP ${error.status})` : ''}`);
+  return error instanceof Error ? error : new Error('DNS enrollment failed');
+}
+
 export async function ensureTestbedCertificate(
   api: EnrollmentApi,
   env: NodeJS.ProcessEnv = process.env,
@@ -33,84 +42,54 @@ export async function ensureTestbedCertificate(
   if (!domain) return;
   if (!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ZONE_ID)
     throw new Error('DNS enrollment requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID');
-  const base = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(env.CLOUDFLARE_ZONE_ID)}/dns_records`;
-  const requestTimeout = 10_000;
-  const request = async (method: string, suffix: string, body?: unknown, absent = false) => {
-    const controller = new AbortController();
-    let failureMessage = `Cloudflare ${method} transport failed or timed out`;
-    try {
-      return await bounded(
-        (async () => {
-          const response = await fetch(base + suffix, {
-            method,
-            headers: {
-              Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}`,
-              'Content-Type': 'application/json',
-            },
-            body: body === undefined ? undefined : JSON.stringify(body),
-            signal: controller.signal,
-          });
-          failureMessage = `Cloudflare ${method} invalid response or timeout (HTTP ${response.status})`;
-          const data = await response.json();
-          if (
-            absent &&
-            response.status === 404 &&
-            data.errors?.some((e: { code: number }) => e.code === 81044)
-          )
-            return null;
-          failureMessage = `Cloudflare ${method} failed (HTTP ${response.status})`;
-          if (!response.ok || data.success !== true) throw new Error(failureMessage);
-          return data.result;
-        })(),
-        requestTimeout,
-        `Cloudflare ${method}`,
-      );
-    } catch {
-      // Provider response bodies and fetch errors can contain credentials.
-      throw new Error(failureMessage);
-    } finally {
-      controller.abort();
-    }
-  };
+  const client = new Cloudflare({
+    apiToken: env.CLOUDFLARE_API_TOKEN,
+    timeout: 10_000,
+    // Retrying an uncertain create can leave a second, untracked TXT record.
+    maxRetries: 0,
+  });
+  const zone = { zone_id: env.CLOUDFLARE_ZONE_ID };
+  const resolver = new Resolver({ timeout: 10_000, tries: 1 });
   const deadline = Date.now() + timeout;
   let ended = false;
   const remaining = () => {
     if (ended || Date.now() >= deadline) throw new Error('DNS enrollment timed out or ended');
     return deadline - Date.now();
   };
-  const pause = () =>
-    bounded(
-      new Promise((resolve) => setTimeout(resolve, Math.min(2_000, remaining()))),
-      remaining(),
-      'DNS propagation',
-    );
-  let callbackError: unknown;
-  let failure: unknown;
+  const pause = () => delay(Math.min(2_000, remaining()));
+  let owned: { id: string; name: string; content: string } | undefined;
+  const checkRecord = async () => {
+    const record = await client.dns.records.get(owned!.id, zone);
+    if (record.type !== 'TXT' || record.name !== owned!.name || record.content !== owned!.content)
+      throw new Error('Cloudflare TXT changed; refusing to use or delete it');
+  };
+  let callbackError: Error | undefined;
+  let failure: Error | undefined;
   let active: Promise<string> | undefined;
-  let owned: { id: string; type: string; name: string; content: string } | undefined;
-  const resolver = new Resolver({ timeout: requestTimeout, tries: 1 });
   try {
     await bounded(
       (async () => {
         await api.connect_testbed();
         remaining();
         await api.ndncert_dns(domain, (recordName, content, status) => {
-          const work = async () => {
+          active = (async () => {
             try {
               remaining();
               const name = recordName.replace(/\.$/, '');
               if (name.toLowerCase() !== `_ndncert-challenge.${domain}`.toLowerCase())
                 throw new Error('Unexpected DNS challenge record');
               if (!owned) {
-                const created = await request('POST', '', { type: 'TXT', name, content, ttl: 60 });
-                if (typeof created?.id !== 'string' || !created.id)
-                  throw new Error('Cloudflare create response missing record ID');
-                owned = { id: created.id, type: 'TXT', name, content };
+                const record = await client.dns.records.create({
+                  ...zone,
+                  type: 'TXT',
+                  name,
+                  content,
+                  ttl: 60,
+                });
+                owned = { id: record.id, name, content };
               }
               remaining();
-              const current = await request('GET', '/' + encodeURIComponent(owned!.id));
-              if (current.type !== 'TXT' || current.name !== name || current.content !== content)
-                throw new Error('Cloudflare TXT readback mismatch');
+              await checkRecord();
               if (status === 'wrong-record') await pause();
               while (true) {
                 remaining();
@@ -124,16 +103,16 @@ export async function ensureTestbedCertificate(
                   if (answers.some((chunks) => chunks.join('') === content)) return 'ready';
                 } catch {
                   remaining();
-                  // Negative caching and transient resolver failures can outlast the API write.
+                  // Allow negative DNS caching and transient resolver failures to clear.
                 }
                 await pause();
               }
             } catch (error) {
-              callbackError ??= error;
-              throw error;
+              // The WASM bridge replaces callback rejection with an empty confirmation.
+              callbackError ??= safeError(error);
+              throw callbackError;
             }
-          };
-          active = work();
+          })();
           return active;
         });
         if (callbackError) throw callbackError;
@@ -144,35 +123,30 @@ export async function ensureTestbedCertificate(
       'DNS enrollment',
     );
   } catch (error) {
-    failure = callbackError ?? error;
+    failure = callbackError ?? safeError(error);
   } finally {
     ended = true;
     resolver.cancel();
-    // WASM has no cancellation API. Fence late callbacks and drain the bounded
-    // in-flight callback before cleanup, so it cannot create records afterward.
+    // Go cannot cancel enrollment. Fence late callbacks and finish any in-flight
+    // publication before deleting the record, including after a timeout.
     await active?.catch(() => {});
     if (owned) {
       try {
-        const suffix = '/' + encodeURIComponent(owned.id);
-        const current = await request('GET', suffix);
-        if (
-          current.type !== 'TXT' ||
-          current.name !== owned.name ||
-          current.content !== owned.content
-        )
-          throw new Error('Owned Cloudflare TXT changed; refusing deletion');
-        await request('DELETE', suffix);
-        if (await request('GET', suffix, undefined, true))
-          throw new Error('Cloudflare TXT deletion not confirmed');
-      } catch (cleanupError) {
-        if (failure) {
-          const message = (error: unknown) =>
-            error instanceof Error ? error.message : 'Unknown failure';
-          failure = new AggregateError(
-            [failure, cleanupError],
-            `${message(failure)}; TXT cleanup failed: ${message(cleanupError)}`,
-          );
-        } else failure = cleanupError;
+        await checkRecord();
+        await client.dns.records.delete(owned.id, zone);
+        const record = await client.dns.records.get(owned.id, zone).catch((error: unknown) => {
+          if (error instanceof Cloudflare.NotFoundError) return null;
+          throw error;
+        });
+        if (record) throw new Error('Cloudflare TXT deletion not confirmed');
+      } catch (error) {
+        const cleanupError = safeError(error);
+        failure = failure
+          ? new AggregateError(
+              [failure, cleanupError],
+              `${failure.message}; TXT cleanup failed: ${cleanupError.message}`,
+            )
+          : cleanupError;
       }
     }
   }

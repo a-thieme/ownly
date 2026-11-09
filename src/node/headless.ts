@@ -14,7 +14,6 @@ import { Workspace } from '../services/workspace';
 import type { WorkspaceProj } from '../services/workspace-proj';
 import { parseFastJoinBundle } from '../services/fast-join';
 import * as utils from '../utils';
-import { installSyncFs } from './sync-fs';
 import { ensureTestbedCertificate } from './ndncert-cloudflare';
 
 export type SyncOptions = {
@@ -60,7 +59,7 @@ export async function bootHeadless(stateDir: string, seedKeychain?: string) {
   // Keep window absent: NewNodeApp already provides its directory keychain
   // and consumer packet store. No browser storage replacement is needed.
   globalThis.origin = 'ownly-headless://local';
-  installSyncFs();
+  Object.assign(globalThis, { fs });
   const wasmExec = './wasm_exec.js';
   await import(/* @vite-ignore */ wasmExec);
   await ndn.setup();
