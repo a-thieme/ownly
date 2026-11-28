@@ -152,7 +152,7 @@ Selected rules from [`ndn/app/schema.trust`](../ndn/app/schema.trust), compiled 
 
 ### 3.2 Cert name shapes (with concrete examples)
 
-All examples below use Alice (owner at `/ndn/site/alice`) and Bob (invitee at `/ndn/site/bob`), workspace `/ndn/site/alice/MarketingTeam`.
+All examples below use Alice (owner at `/ndn/site/alice`) and Bob (invitee at `/ndn/site/bob`), workspace `/ndn/site/alice/marketing-team`.
 
 | Cert | Name | Issuer-id | Signer | Rule satisfied |
 |---|---|---|---|---|
@@ -217,7 +217,7 @@ Four important observations:
 
 3. **`signPreCert` attaches a cached invitation when one is available.** The traditional join fetches and caches the cross-schema packet. Fast join uses its imported credential instead of fetching that packet. On a fresh device the local lookup returns no invitation, and the regular LVS rule validates the precert (§5.3).
 
-4. **The pre-anchor and self-signed anchor certify the same workspace key.** The owner signs the pre-anchor with the identity key, self-signs the anchor with the workspace key, and publishes a certificate list naming the pre-anchor. The workspace key signs final member certificates.
+4. **The pre-anchor and self-signed anchor certify the same workspace key.** The owner signs the pre-anchor with the identity key, self-signs the anchor with the workspace key, and publishes a certificate list naming the pre-anchor. Bob’s validator can follow this CertList, check that the public keys match, and validate the pre-anchor against Alice’s trusted identity certificate before promoting the self-signed anchor. The workspace key signs final member certificates.
 
 ### 3.4 Cert name vs signer — three roles to keep straight
 
@@ -259,16 +259,19 @@ a.publishPendingBootFastJoinCerts()                                  // (2)
 a.ExecWithConnectivity(func() {
     a.NotifyRepoJoin(client, bootGroup, dataPrefix, false)           // (3)
 })
-// The returned credentials use the regular #ephemeral_cert trust path.
+// No cross-schema invitation in the bundle. The ephemeral cert chains to the owner's
+// #ownerid_cert (a trust anchor on the invitee side), so the regular
+// schema rule #user_precert <= #userid_cert | #ephemeral_cert validates
+// the precert without needing a fallback cross-schema.
 // The cross-schema packet for a traditional join is published separately.
 return fast.toJs(), nil                                              // (4)
 ```
 
 Step (1) [`makeFastJoinIdentity`](../ndn/app/workspace.go#L1159-L1208) generates a P-256 key under the invitee’s name, signs the ephemeral certificate with the owner’s identity key using issuer ID `ephemeral`, and updates the fast-join index as described above. It returns `OwnerCert`, `EphemeralSecret`, `EphemeralCert` and `InviteeIdentity` (`invitee.String()`).
 
-Step (2) [`publishPendingBootFastJoinCerts`](../ndn/app/boot_sync.go#L117-L161) loads the latest pending certificate wires for the active boot group and publishes them via SVS. On successful publication it saves the boot state and marks the certificate published for that group.
+Step (2) [`publishPendingBootFastJoinCerts`](../ndn/app/boot_sync.go#L117-L161) loads the latest pending certificate wires for the active boot group. Each certificate keeps its name under `/<invitee>/KEY`; its wire is the content of a boot SVS publication under `/<wksp>/32=boot/32=owner`. On successful publication it saves the boot state and marks the certificate published for that group.
 
-Step (3) [`NotifyRepoJoin`](../ndn/app/repo.go#L45-L91) publishes a `SecurityConfigObject` containing the compiled LVS schema and the gathered anchors. It sends `RepoCmd{SyncJoin: …}` to the repo’s `32=cmd` endpoint with the SVS v3 protocol, boot group, multicast prefix, and security-config name. The boot-group call passes `snapshot=false`; the repo joins to mirror publications without requesting history snapshots.
+Step (3) [`NotifyRepoJoin`](../ndn/app/repo.go#L45-L91) publishes a `SecurityConfigObject` containing the compiled LVS schema and the gathered anchors. It sends `RepoCmd{SyncJoin: …}` to the repo’s `32=cmd` endpoint with the SVS v3 protocol, boot group, multicast prefix, and security-config name. If the repo joins, it mirrors the boot publications in passive mode. Returning the link does not confirm that the repo joined. The boot-group call passes `snapshot=false` to omit the history snapshot request.
 
 Step (4) returns the three credential packets and `invitee_identity` to JS (§2.1).
 
@@ -296,7 +299,7 @@ return `${window.location.origin}${inviteHref}`;
 
 ### 5.1 Modal detection and form
 
-`JoinWorkspaceModal.vue` opens on `/join/:space/`. The watcher at [JoinWorkspaceModal.vue:104](../src/components/home/JoinWorkspaceModal.vue#L104) detects a fast-join link:
+If the workspace has not already been joined, `JoinWorkspaceModal.vue` opens on `/join/:space/`. The watcher at [JoinWorkspaceModal.vue:104](../src/components/home/JoinWorkspaceModal.vue#L104) detects a fast-join link:
 
 ```ts
 const fast = route.query.fj ?? new URLSearchParams(route.hash.slice(1)).get('fj');
@@ -368,25 +371,25 @@ The owner's `ownerSub` ([boot_sync.go:358](../ndn/app/boot_sync.go#L358)) proces
   Result: Bob's user-key Data packet re-signed with the workspace anchor, issuer-id `anchor`, 180-day validity. The resulting cert name is `/<wksp>/<user>/KEY/<kid>/anchor/<v>`, satisfying `#user_cert <= #wksp_anchor`.
 
 - The owner inserts the final cert into their local keychain, stores it in the local packet store, and publishes it back to the boot-sync SVS group.
-- Bob's `participantSub` receives the published final cert, validates it, and inserts it into Bob's keychain.
+- Bob's [`participantSub`](../ndn/app/boot_sync.go#L233-L270) parses the final cert from the content of the owner's boot publication. It checks that the cert has type `ContentTypeKey` and has not expired, then inserts it into Bob's keychain and stores it under the certificate's name. The callback does not separately verify the enclosed certificate's signature.
 
 ### 5.5 DSK round-trip and MLS join
 
 Once Bob has the final cert:
 
 - [DSK exchange](../src/services/workspace.ts#L737-L769): Bob publishes his X25519 public key in a request to the root SVS group. A member with the DSK publishes a [signed response](../ndn/app/encrypt.go#L57-L117) under `/<wksp>/root/32=DSK/<requester-public-key>/<version>`. Bob fetches the response, decrypts the DSK, saves it and acknowledges receipt. `set_encrypt_keys(psk, dsk)` installs the `legacy` content key derived with HKDF-SHA256 from the concatenated PSK and DSK.
-- MLS key package ref published to SVS. Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])`. Bob receives the Welcome, joins the MLS group. Epoch advances.
+- MLS key package ref published to SVS. Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])` and merges the commit, advancing the epoch. Bob receives the Welcome and joins the MLS group.
 
-Bob's workspace is now active.
+Workspace startup waits for the DSK exchange but does not wait for the MLS Welcome.
 
 ---
 
 ## 6. URL, modal, and frontend flow
 
-- **Trigger:** [JoinWorkspaceModal.vue](../src/components/home/JoinWorkspaceModal.vue) opens from `/join/:space/`.
-- **Detection:** parses `#fj=...` or `?fj=...` (the former is the canonical form; the latter is a fallback for chat clients that strip fragments).
+- **Trigger:** On `/join/:space/`, the [dashboard](../src/views/DashboardView.vue#L95-L123) unescapes the workspace NDN name and opens an already-joined workspace directly. Otherwise it opens [JoinWorkspaceModal.vue](../src/components/home/JoinWorkspaceModal.vue).
+- **Detection:** Generated links carry `#fj=...`. The modal also accepts `?fj=...` when supplied; it cannot recover a stripped fragment.
 - **Form:** the dashboard label is editable; **Joining as** displays the designated identity. If the device lacks a local identity key, the modal offers to generate one before importing the credentials. It then decodes the hex PSK and calls `Workspace.join(label, name, false, pskBuf, null)`.
-- **Result:** navigates to `/<wksp>/` and shows the workspace dashboard.
+- **Result:** navigates to `/<escaped-wksp>/` and shows the workspace dashboard. For `/ndn/site/alice/marketing-team`, the route is `/ndn-site-alice-marketing--team/`, independent of the display label.
 
 Each issuance creates a fresh ephemeral certificate. Reopening the same URL reuses the issued credential (§9.2).
 
@@ -398,8 +401,8 @@ Each issuance creates a fresh ephemeral certificate. Reopening the same URL reus
 
 - **Alice** owns `/ndn/site/alice`. Her self-signed identity cert is `/ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>`.
 - **Bob** is at `/ndn/site/bob`. He's never been in this workspace.
-- **Workspace:** `/ndn/site/alice/MarketingTeam`.
-- Workspace has PSK `<psk>`, DSK `<dsk>`, MLS group epoch 1 with Alice as sole member.
+- **Workspace:** `/ndn/site/alice/marketing-team`, display label `MarketingTeam`.
+- Workspace has PSK `<psk>`, DSK `<dsk>`, and a newly created MLS group at epoch 0 with Alice as sole member.
 - The workspace boot-sync group `/<wksp>/32=boot` is running with publisher `32=owner`. The repo at `/ndn/edu/ucla/ndnd/repo` is mirroring it.
 
 Bob's keychain (T=0): testbed root cert, Bob's NDNCERT testbed cert, Bob's self-signed identity cert. No workspace keys.
@@ -431,12 +434,14 @@ secretWire    := sig.MarshalSecret(ephemeralSigner)
 bootGroup     := /<wksp>/32=boot
 forgetFastJoinCertForGroup(bob, bootGroup, ephemeralCert.Name()) // keep the newly issued cert
 rememberFastJoinCert(ephemeralCertWire, {Group: bootGroup, Published: false})
-publishPendingBootFastJoinCerts → publish the cert wire on boot SVS; persist state and mark published
+publishPendingBootFastJoinCerts:
+  → publish the cert wire as content of /<wksp>/32=boot/32=owner/t=<boot>/seq=<n>/v=0
+  → persist state and mark the cert published
 
 NotifyRepoJoin:
   → publish SecurityConfigObject{Schema, Anchors} under the testbed identity
-  → send RepoCmd{SyncJoin: …} to /ndn/edu/ucla/ndnd/repo/32=cmd
-  → repo joins the boot group to mirror publications (§4.2)
+  → send RepoCmd{SyncJoin: …} to /ndn/edu/ucla/ndnd/repo/32=cmd to request the join
+  → if the repo joins, it mirrors boot publications in passive mode (§4.2)
 
 Invitation returned to JS:
   { owner_cert: ownerCertWire, ephemeral_secret: secretWire,
@@ -485,20 +490,20 @@ Returns `entry`.
 
 Bob's keychain now has: testbed root, Bob's NDNCERT cert, Bob's identity cert, **Alice's identity cert** (promoted), and **Bob's ephemeral key + cert**. No invitation wire is stored (fast-join doesn't carry one).
 
-### 7.8 T ≈ +200 ms: Bob publishes precert
+### 7.8 T ≈ +200 ms: Bob publishes the precert’s full name
 
 `GetWorkspace(name, ignore)`:
 
 1. `getIdentitySignerForWorkspace(/<wksp>)` probes `/<wksp>/32=KD/32=fast/<candidate-user>` through LVS and returns `bobEphemeralSigner`.
 2. `trust.Suggest` looks for local `/<wksp>/32=KD` and `/<wksp>/32=RD` signers; when Bob needs a precert it also checks `/<wksp>/32=PD`.
-3. Participant branch. `client.Store().Get(/<wksp>/32=boot/32=INVITE/ndn/site/bob, true)` returns nil (fast-join path doesn't store an invitation wire). `signPreCert` is called with `invitation=nil`, producing a precert with no `CrossSchema` field. The precert validates against the regular schema rule.
-4. `signPreCert(wkspName, bobEphemeralSigner, invitation)`:
+3. Participant branch. `client.Store().Get(/<wksp>/32=boot/32=INVITE/ndn/site/bob, true)` returns nil on Bob's fresh device. The precert validates against the regular schema rule without cross-schema invitation bytes.
+4. `signPreCert(wkspName, bobEphemeralSigner, enc.Wire{invitation})`:
    - `userName := /<wksp>/ndn/site/bob`
    - `userKeyName := /<wksp>/ndn/site/bob/KEY/<user-kid>`
    - `userSigner := KeygenEcc(userKeyName, P-256)`
    - `identityCertName := /.../8b3f9c2e1a0d4756/ephemeral/<v>` (the ephemeral cert)
    - `identityCtxSigner := WithKeyLocator(bobEphemeralSigner, identityCertName)`
-   - `preCertWire := SignCert` with Signer=identityCtxSigner, IssuerId="pre", NotAfter=+14d, CrossSchema=nil (no cross-schema in fast-join path)
+   - `preCertWire := SignCert` with Signer=identityCtxSigner, IssuerId="pre", NotAfter=+14d, and the supplied wire as `CrossSchema`
    - Result: `/<wksp>/ndn/site/bob/KEY/<user-kid>/pre/<pre-v>`
    - `keychain.InsertKey(userSigner); keychain.InsertCert(preCertWire.Join())`
 5. Bob publishes `BootJoin` with his precert’s full name and his local identity certificate.
@@ -520,23 +525,23 @@ Alice’s `ownerSub` receives Bob’s `BootJoin`:
 
 Bob's `participantSub` receives the published final cert and `keychain.InsertCert(finalCertWire)`.
 
-### 7.11 T ≈ +800 ms: DSK round-trip
+### 7.11 After certificate issuance: DSK round-trip
 
 Bob's `findDskRoutine`:
 
 - Generates X25519 ephemeral keypair.
 - Publishes `DSKRequest` to the root SVS group and fetches the response under `/<wksp>/root/32=DSK/<Bob-public-key>`.
-- The responder derives an AES key using X25519 and HKDF-SHA256 and encrypts the 32-byte DSK block by block. Bob derives the same key, decrypts the DSK and acknowledges receipt.
+- The responder [waits to suppress duplicate replies](../ndn/app/workspace.go#L1791-L1804), then derives an AES key using X25519 and HKDF-SHA256 and encrypts the 32-byte DSK block by block. Bob derives the same key, decrypts the DSK and acknowledges receipt.
 - Workspace setup calls `api.set_encrypt_keys(pskBuf, dsk)`. Workspace publications use AES-GCM with the active session key.
 
-### 7.12 T ≈ +1.5 s: MLS join
+### 7.12 After DSK setup: MLS join
 
-- `requestMlsJoin`: publishes Bob's MLS key package ref to SVS.
-- Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])`. Bob receives the Welcome, joins the MLS group. Epoch advances 1 → 2.
+- `requestMlsJoin` publishes Bob's MLS key package ref to SVS. Startup can return without waiting for his Welcome.
+- Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])` and merges the commit. Adding Bob advances the epoch from 0 to 1 here (`e → e+1` for a group at epoch `e`). Bob receives the Welcome and joins at the new epoch.
 
-### 7.13 T ≈ +5 s: Bob sends "Hi Alice!"
+### 7.13 After the Welcome: Bob sends "Hi Alice!"
 
-`WorkspaceChat.sendMessage` adds the message to a Y.Array. The Yjs binary update is bundled, encrypted with the epoch-2 MLS exporter secret (`ownly/svs/aead`, 32 bytes), wrapped in `AeadBlock{TLV 0xC6}`, published to SVS. Alice's SVS subscriber decrypts and applies the Yjs update. Alice sees "Hi Alice!".
+`WorkspaceChat.sendMessage` adds the message to a Y.Array. The Yjs binary update is bundled, encrypted with the epoch-1 MLS exporter secret (`ownly/svs/aead`, 32 bytes), wrapped in `AeadBlock{TLV 0xC6}`, published to SVS. Alice's SVS subscriber decrypts and applies the Yjs update. Alice sees "Hi Alice!".
 
 ### 7.14 Final keychain contents
 
@@ -586,7 +591,7 @@ Alice’s self-signed identity certificate anchors Bob’s fast-join credential.
 |---|---|
 | Forged bundle (attacker creates a fake bundle pointing at a workspace they don't own) | The owner cert in the bundle is self-signed; the invitee promotes it as a trust anchor. **Gap:** no check against previously-known owner cert for the same key name. See §9.1. |
 | MITM during URL sharing | TLS provides transport security. The bundle itself is not encrypted (intentional, the PSK must be readable). |
-| Replayed bundle (same URL used twice) | Each issuance generates a fresh ephemeral certificate. A second import of that URL uses the same invitation key and certificate; a new device joins MLS as a separate leaf. The URL has no one-time-use marker. |
+| Replayed bundle (same URL used twice) | Each issuance generates a fresh ephemeral certificate. A second import of that URL uses the same invitation key and certificate; if admitted to MLS, a new device joins as a separate leaf. The URL has no one-time-use marker. |
 | Stale bundle (> 14 days old) | `import_fast_join_identity` checks `CertIsExpired` and refuses. |
 | Bundle modified in transit (attacker swaps the owner cert) | The ephemeral cert's signature is verified against the owner cert on the invitee side. If the owner cert is swapped, the signature check fails. |
 | Owner loses control of their identity cert (key compromise) | Out of scope — same as for any PKI. The owner can re-issue trust anchors via the standard cert rotation flow. |
@@ -594,7 +599,7 @@ Alice’s self-signed identity certificate anchors Bob’s fast-join credential.
 ### 8.3 What fast-join does NOT protect
 
 - **Content keys.** A holder of the PSK and DSK can derive the `legacy` key. An MLS-encrypted publication requires the key for the epoch named in the publication.
-- **Invitation credentials.** The link contains the private key for the designated ephemeral identity.
+- **Invitation credentials.** Forwarding the link gives the recipient the designated invitee’s starter private key and the workspace PSK. Neither the link nor the PSK alone grants MLS membership or access to all encrypted history.
 - **Repudiation.** Once the invitee joins, they have the same access as any other member. No time-limited access.
 
 ---
@@ -611,7 +616,7 @@ Comparing the received key with an independently verified owner key would provid
 
 ### 9.2 Bundle replay
 
-The invitation credential is generated at issuance. Opening the same link on another device imports the same credential; the URL does not record prior use.
+The invitation credential is generated at issuance. Opening the same link on another device imports the same credential; the URL does not record prior use. MLS admission still requires the owner to accept the device’s key package (§7.12).
 
 ### 9.3 PSK leakage
 
@@ -694,8 +699,8 @@ The ephemeral certificate uses issuer ID `ephemeral` rather than `identity`. Thi
 - **Pre-anchor**: a transitional cert (`/<owner>/wksp/KEY/<kid>/pre/<v>`) signed by the owner's identity cert; bridges the identity cert chain to the workspace anchor.
 - **Owner cert**: Alice's member cert (`/<owner>/wksp/32=owner/KEY/<kid>/anchor/<v>`), signed by the workspace anchor with issuer-id `anchor`.
 - **User cert / Final cert**: a member cert for a non-owner user, signed by the workspace anchor with issuer-id `anchor`, 180-day validity. Replaces the precert after boot sync.
-- **Precert**: a 14-day cert (`/<wksp>/<user>/KEY/<kid>/pre/<v>`) signed by the user's identity or ephemeral key. Legacy joins may attach a `CrossSchema` field; fast joins do not. Submitted to boot-sync for owner to re-sign as the final user cert.
-- **Cross-schema**: a signed NDN Data packet carrying rules that authorise a key from outside the LVS trust schema to participate in the workspace. Attached to precerts to make them validatable.
+- **Precert**: a 14-day cert (`/<wksp>/<user>/KEY/<kid>/pre/<v>`) signed by the user's identity or ephemeral key. Legacy joins may attach a cached cross-schema invitation; fast join needs no cross-schema invitation bytes. `BootJoin` names the precert for the owner to fetch and re-sign as the final user cert.
+- **Cross-schema**: a signed NDN Data packet carrying rules that authorise a key from outside the LVS trust schema to participate in the workspace. A traditional join can attach it to a precert.
 - **Peer index**: a `cert → group → published` map, persisted via JS callbacks under `/local/peer-identities`. Tracks which peer certs have been published to which boot-sync groups. Fast-join ephemeral certificates use a separate publication index, `/local/fast-join-ephemeral-certificates`.
 - **Bundle**: base64url-encoded v5 JSON envelope with `v: 5`, `label`, `wksp`, `psk`, `inviteeIdentity`, and three base64url-encoded binary fields (`ownerCert`, `ephemeralSecret`, `ephemeralCert`), carried in the URL fragment.
 - **PromoteAnchor**: the `TrustConfig.PromoteAnchor` operation that installs a self-signed cert as a local trust root. Adds to a multi-rooted set (any root can validate a chain). The key step that lets fast-join work without testbed chaining, but not the only source of trust — the testbed root is always present too.
