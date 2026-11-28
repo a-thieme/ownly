@@ -10,9 +10,14 @@ A single fast-join URL invites a new device under the NDN name designated by the
 
 ## 1. Motivation
 
-A [traditional join link](../src/services/workspace-invite.ts#L1467-L1474) can provide the workspace key, but a new device still needs a separate invitation. With fast join, the owner can send one link without first exchanging identity certificates with the invitee. The invitee can check which NDN name the owner invited and join from that link.
+The previous invitation flow required the invitee to receive an out-of-band PSK and to trust the workspace anchor transitively through a precert signed by the owner. This had two problems:
 
-**Non-goals:** Fast join changes how the owner bootstraps trust and delivers the PSK. Invitation issuance is owner-only. MLS admission and epoch rotation use the workspace's existing MLS protocol; importing the invitation does not itself admit the device to an MLS epoch or rotate the PSK.
+1. **PSK must be communicated out-of-band.** The PSK is the only thing that lets a new device decrypt existing workspace SVS state.
+2. **Trust is implicit.** The invitee trusts the workspace because the owner signed the user's precert. There is no in-band proof that the owner is who they claim to be.
+
+Fast-join fixes both: a single URL carries the owner's identity cert (in-band provenance), an ephemeral identity signed by the owner (in-band trust binding), and the legacy PSK (in-band decryption key). The cross-schema invitation wire that was originally part of the bundle is no longer needed — the ephemeral cert chains to a trust root via the regular LVS schema rule, making a fallback cross-schema redundant. Legacy invites (pre-v:4 bundles) still carry and use the cross-schema.
+
+**Non-goals:** fast-join does not change the MLS state machine — only the trust bootstrap. It is owner-only; members cannot invite. The PSK stays in-band; rotation is a separate problem.
 
 ---
 
