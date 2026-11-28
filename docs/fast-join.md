@@ -10,10 +10,7 @@ A single fast-join URL invites a new device under the NDN name designated by the
 
 ## 1. Motivation
 
-A new device needs two things: a credential to obtain a workspace member certificate and key material to read workspace content.
-
-1. **Invitation and trust.** In the traditional flow the invitee obtains the owner's published cross-schema invitation and signs a workspace precertificate with their own identity key. With a fast-join link the owner supplies an ephemeral key, its owner-signed certificate, and the owner identity certificate that verifies it. The invitee trusts the owner certificate on first use and signs the workspace precertificate with the ephemeral key. The `inviteeIdentity` field makes the intended NDN name visible before the invitee joins.
-2. **Workspace key delivery.** The invitee needs the workspace PSK and DSK to derive the `legacy` content key. Putting the PSK in the same link avoids asking the owner for it separately. After obtaining a workspace member certificate, the invitee requests the DSK from a workspace member (§5.5). The [traditional join URL](../src/services/workspace-invite.ts#L1467-L1474) can also supply the PSK, as a query parameter.
+A [traditional join link](../src/services/workspace-invite.ts#L1467-L1474) can provide the workspace key, but a new device still needs a separate invitation. With fast join, the owner can send one link without first exchanging identity certificates with the invitee. The invitee can check which NDN name the owner invited and join from that link.
 
 **Non-goals:** Fast join changes how the owner bootstraps trust and delivers the PSK. Invitation issuance is owner-only. MLS admission and epoch rotation use the workspace's existing MLS protocol; importing the invitation does not itself admit the device to an MLS epoch or rotate the PSK.
 
