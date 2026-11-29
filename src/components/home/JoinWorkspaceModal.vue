@@ -31,14 +31,6 @@
       <p class="help">Unique network identifier of the workspace</p>
     </div>
 
-    <div v-if="!fastJoin" class="field">
-      <label class="label">Pre-Shared Key</label>
-      <div class="control">
-        <input class="input soft-if-dark" type="text" placeholder="..." v-model="opts.psk" />
-      </div>
-      <p class="help">Ask the owner of the workspace for the key</p>
-    </div>
-
     <div class="field has-text-right">
       <div class="control">
         <button class="button mr-2" :disabled="loading" @click="close">Cancel</button>
@@ -58,7 +50,7 @@ import * as utils from '@/utils';
 import { Toast } from '@/utils/toast';
 import { Workspace } from '@/services/workspace';
 import ndn from '@/services/ndn';
-import { parseFastJoinBundle, type FastJoinBundle } from '@/services/fast-join';
+import { parseFastJoinBundleFromLocation, type FastJoinBundle } from '@/services/fast-join';
 
 const props = defineProps({
   show: {
@@ -79,7 +71,6 @@ const loading = ref(false);
 const opts = ref({
   label: String(),
   name: String(),
-  psk: String(),
 });
 const fastJoin = ref<FastJoinBundle | null>(null);
 
@@ -90,7 +81,6 @@ watch(
 
     opts.value.label = String();
     opts.value.name = String();
-    opts.value.psk = String();
     fastJoin.value = null;
 
     // Check if URL specifies a workspace
@@ -98,13 +88,15 @@ watch(
       const space = route.params.space as string;
       opts.value.name = utils.unescapeUrlName(space || String());
       opts.value.label = (route.query.label as string) || String();
-      opts.value.psk = (route.query.psk as string) || String();
-      const fast = route.query.fj ?? new URLSearchParams(route.hash.slice(1)).get('fj');
-      if (typeof fast === 'string' && fast) {
-        fastJoin.value = parseFastJoinBundle(fast);
+      if ('fj' in route.query || new URLSearchParams(route.hash.slice(1)).has('fj')) {
+        fastJoin.value = parseFastJoinBundleFromLocation(route.query.fj, route.hash);
+        if (!fastJoin.value) {
+          Toast.error('Invalid fast join link. Ask the inviter for a new one.');
+          close();
+          return;
+        }
         opts.value.name = fastJoin.value.wksp;
         opts.value.label = fastJoin.value.label;
-        opts.value.psk = fastJoin.value.psk;
       }
     }
   },
@@ -117,12 +109,8 @@ async function join() {
     // Validate the inputs
     const label = opts.value.label.trim();
     const name = opts.value.name.trim();
-    const psk = opts.value.psk.trim();
-    if (!label || !name || (!fastJoin.value && !psk)) {
+    if (!label || !name) {
       throw new Error('Please fill in all the fields');
-    }
-    if (fastJoin.value && !psk) {
-      throw new Error('Fast join link is missing the workspace key');
     }
 
     if (fastJoin.value) {
@@ -150,14 +138,7 @@ async function join() {
     }
 
     // Join the workspace without attempting create
-    const pskBuf = utils.fromHex(psk);
-    const finalName = await Workspace.join(
-      label,
-      name,
-      false,
-      pskBuf,
-      null,
-    );
+    const finalName = await Workspace.join(label, name, false, null);
 
     emit('join', finalName);
     emit('close');

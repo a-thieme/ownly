@@ -18,14 +18,6 @@
       <p class="help">Unique network identifier of the workspace</p>
     </div>
 
-    <div class="field">
-      <label class="label">Pre-Shared Key</label>
-      <div class="control">
-        <input class="input" type="text" placeholder="..." />
-      </div>
-      <p class="help">Ask the owner of the workspace for the key</p>
-    </div>
-
     <div class="field has-text-right">
       <div class="control">
         <button class="button mr-2">Cancel</button>

@@ -11,8 +11,9 @@ import { GlobalBus } from '@/services/event-bus';
 import * as utils from '@/utils/index';
 import { Toast } from '@/utils/toast';
 
-import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
+import type { WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
 import type { Router } from 'vue-router';
+import { shallowRef } from 'vue';
 import type { IWkspStats } from '@/services/types';
 
 /**
@@ -23,8 +24,10 @@ declare global {
   // eslint-disable-next-line no-var
   var ActiveWorkspace: Workspace | null;
   // eslint-disable-next-line no-var
-  var ActiveWorkspaceSetup: { name: string; promise: Promise<Workspace> } | null;
+  var ActiveWorkspaceSetup: { name: string; ignore: boolean; promise: Promise<Workspace> } | null;
 }
+
+export class MlsAdmissionPendingError extends Error {}
 
 /**
  * Workspace service
@@ -44,6 +47,7 @@ export class Workspace {
   }>();
   private readonly seenRefreshPings = new Map<string, number>();
   private ownerRecoveryRetryTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  public readonly admissionError = shallowRef<Error>();
 
 
 
@@ -103,21 +107,6 @@ export class Workspace {
         throw err;
       }
 
-      // Check if we have the encryption keys
-      if (!metadata.psk) {
-        throw new Error('Missing PSK, cannot start workspace');
-      }
-      if (!metadata.dsk) {
-        await Workspace.findDskRoutine(metadata, api);
-      }
-      await api.set_encrypt_keys(utils.fromHex(metadata.psk), utils.fromHex(metadata.dsk!));
-
-      if (metadata.mlsKeys?.length) {
-        for (const entry of [...metadata.mlsKeys].reverse()) {
-          await api.set_encrypt_key(entry.sessionId, utils.fromHex(entry.mlsKey));
-        }
-      }
-
       // Build the root provider without starting network delivery. MLS state
       // and callbacks must be ready before Welcome or Commit refs can arrive.
       provider = await SvsProvider.createPaused(api, 'root');
@@ -159,14 +148,7 @@ export class Workspace {
         );
 
       if (shouldRequestMls) {
-        try {
-          await inviteManager.requestMlsJoin();
-        } catch (e) {
-          // keep workspace usable; retry next startup
-          console.warn('Failed to publish MLS key package ref', e);
-          metadata.mlsJoinRequested = false;
-          await _o.stats.put(metadata.name, metadata);
-        }
+        await workspace.tryRequestAdmission();
       }
 
 
@@ -563,9 +545,27 @@ export class Workspace {
   /**
    * Setup workspace from URL parameter.
    * @param space Workspace name from URL
-   * @returns Workspace object or null if not found
+   * @returns Workspace ready for editing; a pending join stays active to receive its Welcome
    */
   public static async setup(space: string): Promise<Workspace> {
+    const workspace = await Workspace.start(space);
+    if (!workspace.invite.hasCurrentMlsKey()) {
+      throw workspace.admissionError.value ?? new MlsAdmissionPendingError('Waiting for MLS admission.');
+    }
+    return workspace;
+  }
+
+  public async tryRequestAdmission(): Promise<void> {
+    this.admissionError.value = undefined;
+    try {
+      await this.invite.requestMlsJoin();
+    } catch (err) {
+      // Keep the receiver alive: a delayed Welcome can still arrive, or the user can retry.
+      this.admissionError.value = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  private static async start(space: string, selection?: AbortSignal): Promise<Workspace> {
     if (!space) {
       throw new Error('No workspace name provided');
     }
@@ -575,6 +575,7 @@ export class Workspace {
 
     // Get workspace configuration from storage
     const metadata = await _o.stats.get(space);
+    selection?.throwIfAborted();
     if (!metadata) {
       throw new Error(`Workspace not found, have you joined it? <br/> [${space}]`);
     }
@@ -586,38 +587,28 @@ export class Workspace {
     metadata.lastAccess = Date.now();
     _o.stats.put(space, metadata); // background
 
+    const ignore = metadata.ignore ?? false;
+    while (globalThis.ActiveWorkspaceSetup) {
+      const pending = globalThis.ActiveWorkspaceSetup;
+      if (pending.name === metadata.name && pending.ignore === ignore) {
+        return pending.promise;
+      }
+      await pending.promise.catch(() => {});
+      selection?.throwIfAborted();
+    }
+
     // Start workspace if not already active
     if (
       globalThis.ActiveWorkspace?.metadata.name === metadata.name &&
-      (globalThis.ActiveWorkspace.metadata.ignore ?? false) === (metadata.ignore ?? false)
+      (globalThis.ActiveWorkspace.metadata.ignore ?? false) === ignore
     ) {
       return globalThis.ActiveWorkspace;
     }
 
-    const pendingSetup = globalThis.ActiveWorkspaceSetup;
-    if (pendingSetup) {
-      const pendingWorkspace = await pendingSetup.promise.catch(() => null);
-      if (
-        pendingWorkspace?.metadata.name === metadata.name &&
-        (pendingWorkspace.metadata.ignore ?? false) === (metadata.ignore ?? false)
-      ) {
-        return pendingWorkspace;
-      }
-    }
-
-    try {
-      await globalThis.ActiveWorkspace?.destroy();
-    } catch (e) {
-      console.error(e);
-      GlobalBus.emit('wksp-error', new Error(`Failed to stop workspace: ${e}`));
-    }
-
     const setup = {
       name: metadata.name,
-      promise: Workspace.create(metadata).then((workspace) => {
-        globalThis.ActiveWorkspace = workspace;
-        return workspace;
-      }),
+      ignore,
+      promise: Workspace.switchTo(metadata),
     };
     globalThis.ActiveWorkspaceSetup = setup;
     try {
@@ -629,15 +620,29 @@ export class Workspace {
     }
   }
 
-  /**
-   * Setup workspace from URL parameter or redirect to home.
-   *
-   * @param router Vue router
-   */
-  public static async setupOrRedir(router: Router): Promise<Workspace | null> {
+  private static async switchTo(metadata: IWkspStats): Promise<Workspace> {
     try {
-      return await Workspace.setup(router.currentRoute.value.params.space as string);
+      await globalThis.ActiveWorkspace?.destroy();
     } catch (e) {
+      console.error(e);
+      GlobalBus.emit('wksp-error', new Error(`Failed to stop workspace: ${e}`));
+    }
+    const workspace = await Workspace.create(metadata);
+    globalThis.ActiveWorkspace = workspace;
+    return workspace;
+  }
+
+  /**
+   * Start the receiver for the selected route, even if its Welcome is still pending.
+   */
+  public static async openForRoute(router: Router, selection?: AbortSignal): Promise<Workspace | null> {
+    const { space } = router.currentRoute.value.params;
+    try {
+      return await Workspace.start(space as string, selection);
+    } catch (e) {
+      if (selection?.aborted || router.currentRoute.value.params.space !== space) {
+        return null;
+      }
       console.error(e);
       if (router.currentRoute.value.path !== '/') {
         await router.push('/');
@@ -645,6 +650,11 @@ export class Workspace {
       GlobalBus.emit('wksp-error', new Error(`Failed to start workspace: ${e}`));
       return null;
     }
+  }
+
+  public static async setupOrRedir(router: Router): Promise<Workspace | null> {
+    const workspace = await Workspace.openForRoute(router);
+    return workspace?.invite.hasCurrentMlsKey() ? workspace : null;
   }
 
   /**
@@ -673,30 +683,16 @@ export class Workspace {
    * @param label Display name
    * @param wksp Workspace name
    * @param create Create the workspace if it does not exist
-   * @param psk Pre-shared key for encryption
    * @param payload App-defined payload passed to boot sync; pass null when unused
    */
   public static async join(
     label: string,
     wksp: string,
     create: boolean,
-    psk: Uint8Array | null,
     payload: Uint8Array | null,
   ): Promise<string> {
     const metadata = await _o.stats.get(wksp);
     if (metadata && !metadata.revoked) throw new Error('You have already joined this workspace');
-
-    // Generate or validate PSK
-    if (create) {
-      psk = new Uint8Array(32);
-      globalThis.crypto.getRandomValues(psk);
-    } else if (psk?.length !== 32) {
-      throw new Error('Invalid PSK length != 32');
-    }
-
-    // Generate DSK if creating a new workspace
-    const dsk = create ? new Uint8Array(32) : null;
-    if (create && dsk) globalThis.crypto.getRandomValues(dsk);
 
     // Join workspace - this will check invitation etc.
     const finalName = await ndn.api.join_workspace(wksp, create, payload);
@@ -719,54 +715,9 @@ export class Workspace {
       revoked: undefined,
       deviceId: globalThis.crypto.randomUUID(),
       isMasterDevice: create && isOwner,
-      psk: utils.toHex(psk),
-      dsk: dsk ? utils.toHex(dsk) : null,
     });
 
     return finalName;
-  }
-
-  /**
-   * Routine to get the DSK key if it is not already present.
-   *
-   * @param metadata Metadata of the workspace
-   * @param api Workspace API
-   *
-   * @throws Error if DSK key cannot be obtained
-   */
-  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI) {
-    // Start the root SVS group without subscribing
-    // This will allow us to publish the DSK key request
-    let rootSvs: SvsAloApi | null = null;
-
-    try {
-      const { svs } = await SvsProvider.createComponents(api, 'root');
-      rootSvs = svs;
-      await rootSvs.start();
-
-      if (!metadata.dskExch) {
-        const dskExch = await rootSvs.pub_dsk_request();
-        metadata.dskExch = utils.toHex(dskExch);
-
-        // Persist the key exchange key so that this process can be asynchronous
-        await globalThis._o.stats.put(metadata.name, metadata);
-      }
-
-      // Wait for DSK key or throw error
-      const dskExch = utils.fromHex(metadata.dskExch);
-      const dsk = await api.wait_for_dsk(dskExch);
-
-      // Persist the DSK key
-      metadata.dsk = utils.toHex(dsk);
-      await globalThis._o.stats.put(metadata.name, metadata);
-
-      // Acknowledge the DSK key
-      await rootSvs.pub_dsk_ack(dskExch);
-    } catch (e) {
-      throw new Error(`No DSK, try again later when others are online: ${e}`);
-    } finally {
-      await rootSvs?.stop();
-    }
   }
 
   private static async ensureDeviceMetadata(metadata: IWkspStats): Promise<void> {

@@ -6,7 +6,7 @@
     <!-- This view will show the main app -->
     <main v-else-if="!showLogin" class="router-view">
       <!-- Main navigation menu ("bar" for historical reasons) -->
-      <NavBar class="nav-bar" :class="{ show: showNav }"></NavBar>
+      <NavBar class="nav-bar" :class="{ show: showNav }" :loading-workspace="openingWorkspace || !!pendingWorkspace" />
 
       <!-- Backdrop for navigation on mobile -->
       <div v-if="showNav" class="nav-backdrop" @click="showNav = false"></div>
@@ -21,7 +21,13 @@
         </div>
 
         <!-- Main content -->
-        <RouterView v-slot="{ Component }">
+        <div v-if="pendingWorkspace?.admissionError.value" class="absolute-center has-text-centered">
+          <p role="alert">Could not request MLS admission: {{ pendingWorkspace.admissionError.value.message }}</p>
+          <button class="button mt-3" @click="retryAdmission">Retry admission</button>
+        </div>
+        <LoadingSpinner v-else-if="openingWorkspace || pendingWorkspace" class="absolute-center"
+          :text="pendingWorkspace ? 'Waiting for MLS admission ...' : 'Loading your workspace ...'" />
+        <RouterView v-else v-slot="{ Component }">
           <Transition name="fade-2" mode="out-in">
             <component class="router-view-content" :is="Component" />
           </Transition>
@@ -32,16 +38,18 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { RouterView, useRoute, useRouter } from 'vue-router';
 
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
 import { faBars } from '@fortawesome/free-solid-svg-icons';
 
 import NavBar from '@/components/NavBar.vue';
+import LoadingSpinner from '@/components/LoadingSpinner.vue';
 import LandingView from '@/views/LandingView.vue';
 
 import { GlobalBus } from '@/services/event-bus';
+import { Workspace } from '@/services/workspace';
 import { Toast } from '@/utils/toast';
 
 import { marked } from 'marked';
@@ -66,6 +74,45 @@ const route = useRoute();
 const router = useRouter();
 const showLogin = ref(true);
 const showNav = ref(false);
+const openingWorkspace = ref(false);
+const pendingWorkspace = shallowRef<Workspace>();
+
+function retryAdmission() {
+  const workspace = pendingWorkspace.value;
+  if (workspace?.admissionError.value && !workspace.invite.hasCurrentMlsKey()) {
+    void workspace.tryRequestAdmission();
+  }
+}
+
+watch(
+  () => !showLogin.value && route.name !== 'join' && route.params.space,
+  async (space, _, onCleanup) => {
+    pendingWorkspace.value = undefined;
+    openingWorkspace.value = !!space;
+    if (!space) {
+      return;
+    }
+
+    const selection = new AbortController();
+    onCleanup(() => selection.abort());
+    const workspace = await Workspace.openForRoute(router, selection.signal);
+    if (selection.signal.aborted || !workspace) {
+      return;
+    }
+
+    openingWorkspace.value = false;
+    if (!workspace.invite.hasCurrentMlsKey()) {
+      pendingWorkspace.value = workspace;
+      onCleanup(
+        watch(
+          () => workspace.invite.hasCurrentMlsKey(),
+          () => { pendingWorkspace.value = undefined; },
+          { once: true },
+        ),
+      );
+    }
+  },
+);
 
 watch(
   () => route.path,

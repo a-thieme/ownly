@@ -118,9 +118,10 @@ export interface WorkspaceAPI {
   /** Export the current local workspace certificate */
   export_workspace_cert(): Promise<Uint8Array>;
 
-  /** Set the encryption keys */
-  set_encrypt_keys(psk: Uint8Array, dsk: Uint8Array): Promise<void>;
+  /** Install an MLS epoch key and select it for new publications. */
   set_encrypt_key(sessionId: string, key: Uint8Array): Promise<void>;
+  /** Clear this workspace's active cipher and historical key ring. */
+  clear_encrypt_keys(): Promise<void>;
 
   /** Start the workspace */
   start(): Promise<void>;
@@ -153,9 +154,6 @@ export interface WorkspaceAPI {
   forget_peer_identity(invitee: string): Promise<void>;
   /** Create a self-contained fast-join invitation for a given NDN name */
   make_fast_join_invitation(invitee: string): Promise<FastJoinInvitation>;
-
-  /** Wait for DSK to appear for the given key */
-  wait_for_dsk(key: Uint8Array): Promise<Uint8Array>;
 }
 
 export type MlsRefPub = {
@@ -193,10 +191,6 @@ export interface SvsAloApi {
   pub_refresh_pong(request_id: string, requester: string, responder: string, freshness: number, sentAt: string): Promise<string>;
   /** Publish blob fetch command */
   pub_blob_fetch(name: string, encapsulate: Uint8Array | undefined): Promise<string>;
-  /** Publish request for the DSK */
-  pub_dsk_request(): Promise<Uint8Array>;
-  /** Publish ack for the DSK response */
-  pub_dsk_ack(key: Uint8Array): Promise<void>;
 
   /** Publish MLS key package for a new member */
   pub_mls_kp_ref(invitee: string, blobName: string, sessionId: string): Promise<string>;

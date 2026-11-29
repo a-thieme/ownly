@@ -98,7 +98,7 @@ async function create() {
     }
 
     // Join the workspace with attempt to create
-    const finalName = await Workspace.join(label, fullName.value, true, null, null);
+    const finalName = await Workspace.join(label, fullName.value, true, null);
 
     emit('create', finalName);
     emit('close');

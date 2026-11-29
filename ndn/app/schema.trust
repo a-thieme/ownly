@@ -120,9 +120,6 @@
 // MLS state reset Request
 #mls_rst_req: #owner/wksp/"root"/"32=MLS_RST_REQ"/#owner/_/_/#requester/_ <= #owner_cert
 
-// DSK exchange
-#dsk: #owner/wksp/"root"/"32=DSK"/_ <= #owner_cert | #user_cert
-
 // Repo management uses the existing testbed-user identity bindings.
 #repo_operation: operation & { operation: "32=repo" | "32=repo-security" }
 #repo_request: #user1/#repo_operation <= #testbed_user_cert1

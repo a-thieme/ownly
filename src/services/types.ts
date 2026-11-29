@@ -24,12 +24,6 @@ export type IWkspStats = {
   /** Whether this local device is the designated master MLS device */
   isMasterDevice?: boolean;
 
-  /** Pre-shared key */
-  psk: string;
-  /** Dynamic-shared key */
-  dsk: string | null;
-  /** DSK request key */
-  dskExch?: string;
   /** Invitee already published MLS key package request */
   mlsJoinRequested?: boolean;
   mlsJoinRequestedAt?: number;
