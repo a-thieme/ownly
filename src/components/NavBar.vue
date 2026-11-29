@@ -68,7 +68,7 @@
         </ul>
       </template>
 
-      <template v-if="routeIsWorkspace">
+      <template v-if="routeIsWorkspace && !loadingWorkspace">
         <p class="menu-label">Projects</p>
         <ul class="menu-list project-list">
           <li v-for="proj in projects" :key="proj.uuid" class="project-item">
@@ -291,6 +291,7 @@ import QrModal from './QrModal.vue';
 
 import Bugsnag from '@bugsnag/js';
 
+defineProps<{ loadingWorkspace: boolean }>();
 const route = useRoute();
 const routeIsDashboard = computed(() =>
   ['dashboard', 'join', 'about', 'help'].includes(String(route.name)),

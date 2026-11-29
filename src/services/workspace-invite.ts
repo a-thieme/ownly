@@ -1,5 +1,6 @@
 import * as utils from '@/utils';
 import * as Y from 'yjs';
+import { shallowRef } from 'vue';
 
 import type { Router } from 'vue-router';
 import type { WorkspaceAPI, MlsRefPub } from '@/services/ndn';
@@ -33,7 +34,7 @@ export class WorkspaceInviteManager {
   private readonly ownerDevices: Y.Map<IOwnerDeviceRecord>;
   private mlsClient: OpenMlsLiteClient | null = null;
   private mlsGroup: OpenMlsLiteGroup | null = null;
-  private installedMlsKey?: { group: OpenMlsLiteGroup; sessionId: string };
+  private readonly installedMlsKey = shallowRef<{ group: OpenMlsLiteGroup; sessionId: string }>();
   private mlsInitPromise: Promise<void> | null = null;
   private pendingKeyPackage: Uint8Array | null = null;
   private restoredPendingMlsClient = false;
@@ -285,7 +286,7 @@ export class WorkspaceInviteManager {
   }
 
   public hasCurrentMlsKey(): boolean {
-    const key = this.installedMlsKey;
+    const key = this.installedMlsKey.value;
     return !!key && this.mlsGroup === key.group && this.currentMlsSessionId() === key.sessionId;
   }
 
@@ -535,9 +536,9 @@ export class WorkspaceInviteManager {
         }
       }
       await this.api.set_encrypt_key(sessionId, key);
-      this.installedMlsKey = { group, sessionId };
+      this.installedMlsKey.value = { group, sessionId };
     } catch (err) {
-      this.installedMlsKey = undefined;
+      this.installedMlsKey.value = undefined;
       await this.api.clear_encrypt_keys();
       throw err;
     }
