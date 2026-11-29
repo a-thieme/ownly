@@ -54,10 +54,7 @@ function base64UrlToBytes(input: string): Uint8Array {
 
 export function serializeFastJoinBundle(bundle: FastJoinBundle): string {
   const json: JsonFastJoinBundle = {
-    v: 6,
-    label: bundle.label,
-    wksp: bundle.wksp,
-    inviteeIdentity: bundle.inviteeIdentity,
+    ...bundle,
     ownerCert: bytesToBase64Url(bundle.ownerCert),
     ephemeralSecret: bytesToBase64Url(bundle.ephemeralSecret),
     ephemeralCert: bytesToBase64Url(bundle.ephemeralCert),
@@ -84,10 +81,7 @@ export function parseFastJoinBundle(input: string): FastJoinBundle {
   }
 
   return {
-    v: 6,
-    label: json.label,
-    wksp: json.wksp,
-    inviteeIdentity: json.inviteeIdentity,
+    ...json,
     ownerCert: base64UrlToBytes(json.ownerCert),
     ephemeralSecret: base64UrlToBytes(json.ephemeralSecret),
     ephemeralCert: base64UrlToBytes(json.ephemeralCert),

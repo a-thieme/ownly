@@ -70,7 +70,7 @@ type FastJoinBundle = {
 };
 ```
 
-`parseFastJoinBundle` accepts only v6. If a link uses an older version, ask the owner to issue a new one. The fragment keeps the generated bundle out of HTTP requests.
+The URL fragment keeps the bundle out of HTTP requests.
 
 ### 2.3 The `ephemeral` issuer-id (vs `identity`)
 
@@ -325,7 +325,7 @@ return `${window.location.origin}${inviteHref}`;
 
 ### 5.1 Modal detection and form
 
-[`JoinWorkspaceModal.vue`](../src/components/home/JoinWorkspaceModal.vue) opens on `/join/:space/`. When the URL contains `fj`, the modal parses the bundle and fills in its workspace name and label. If the bundle is invalid, it closes the form and asks the user for a new link.
+[`JoinWorkspaceModal.vue`](../src/components/home/JoinWorkspaceModal.vue) opens on `/join/:space/`. When the URL contains `fj`, the modal parses the bundle and fills in its workspace name and label.
 
 When login is required, [`LandingLogin.vue`](../src/components/landing/LandingLogin.vue) checks that the NDN name predicted from the email address or DNS domain matches `inviteeIdentity` before starting the challenge. If a local identity already exists, it also checks its name before finishing login.
 
@@ -393,7 +393,7 @@ The owner's `ownerSub` ([boot_sync.go:324-487](ndn/app/boot_sync.go#L324)) proce
 
 ### 5.5 MLS admission and workspace encryption
 
-Alice's master device creates the MLS group before publishing the first workspace update. Once Bob has his final certificate, he publishes an MLS KeyPackage reference on root SVS. Alice adds him and publishes a Welcome reference and a Commit reference. Bob processes the Welcome; both devices export the same 32-byte key for the new epoch with the label `ownly/svs/aead`.
+Alice's master device creates the MLS group before publishing the first workspace content. Once Bob has his final certificate, he publishes an MLS KeyPackage reference on root SVS. Alice adds him and publishes a Welcome reference and a Commit reference. Bob processes the Welcome; both devices export the same 32-byte key for the new epoch with the label `ownly/svs/aead`.
 
 Ownly protects Yjs updates, including compressed updates in history snapshots, with AES-GCM under that key. The `AeadBlock` names the group and epoch, so a device can read earlier MLS publications for which it retained an epoch key. The creator marks its epoch-zero updates `CreatorOnly` (optional TLV `0xE0`). Later members skip those updates if they lack the key and receive the state the owner republishes after admission. Certificate and MLS admission traffic can run before an epoch key is available.
 
@@ -664,8 +664,6 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 - [ndn/app/schema.trust:74–88](../ndn/app/schema.trust#L74-L88) — `#ephemeral_cert` and `#user_precert` rules.
 
 **Build impact:** `schema.tlv` must be recompiled from `schema.trust` using the python-ndn `lvs` compiler. See [ownly-trust-schema-build](../.claude/projects/-Users-tianyuan-Documents-Work-ownly/memory/ownly-trust-schema-build.md) for the build procedure (Python venv at `/tmp/ownly-schema-build/venv`, then `rm -rf` to clean up).
-
-**Bundle version:** see [§2.2](#22-url-shape) for the current fields and supported versions.
 
 ---
 

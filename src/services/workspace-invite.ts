@@ -230,6 +230,8 @@ export class WorkspaceInviteManager {
     }
 
     this.ownerControl.observe(this.ownerControlObserver);
+    // These roster edits are encrypted Yjs publications. A joining owner device
+    // waits for MLS admission before writing to the shared roster.
     if (this.mlsGroup) {
       this.maybeRegisterLocalOwnerDeviceRecord();
       if (!this.sharedMasterDeviceId() && this.wsmeta.isMasterDevice) {
@@ -241,6 +243,8 @@ export class WorkspaceInviteManager {
     }
 
     await this.syncMasterDeviceFlag();
+    // If this master later loses its group state, it must recover the group
+    // instead of creating a second one for the same workspace.
     if (this.mlsGroup && this.isMasterDevice() && !this.wsmeta.mlsOwnerBootstrapped) {
       this.wsmeta.mlsOwnerBootstrapped = true;
       await _o.stats.put(this.wsmeta.name, this.wsmeta);
