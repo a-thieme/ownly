@@ -4,7 +4,7 @@
 **Bundle format version:** `v: 5`
 **Issuer-id for ephemeral certs:** `ephemeral`
 
-A single fast-join URL invites a new device under the NDN name designated by the owner. The device imports the owner-signed ephemeral credential and promotes the owner's self-signed identity certificate as one of its local trust anchors. The URL also carries the workspace pre-shared key (PSK) used to read legacy workspace content (§5.5). The regular LVS rules validate the fast-join precertificate through the ephemeral certificate. The traditional invitation flow instead publishes a signed cross-schema invitation under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>`; that packet travels separately from the fast-join URL.
+A single fast-join URL invites a new device under the NDN name designated by the owner. The device imports the owner-signed ephemeral certificate and promotes the owner's self-signed identity certificate as one of its local trust anchors. The URL also carries the workspace pre-shared key (PSK) used to read legacy workspace content (§5.5). The regular LVS rules validate the fast-join precertificate through the ephemeral certificate. The traditional invitation flow instead publishes a signed cross-schema invitation under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>`.
 
 ---
 
@@ -47,13 +47,9 @@ return data.Wire, nil
 
 The packet name is `<invitee>/KEY/<ek-rand>`. Its content type is `ContentTypeSigningKey` (`0x09`); its content is the P-256 private key in SEC 1 `ECPrivateKey` DER format. The ephemeral key signs the packet.
 
-Three reasons the wire must be a Data packet:
+The Data packet carries the key name alongside the private-key bytes so the invitee can match `EphemeralSecret` to `EphemeralCert` by name (§5.2).
 
-1. **Self-describing name.** Without the Data wrapper the receiver wouldn't know which key the bytes belong to — the cert (`EphemeralCert`) and the secret (`EphemeralSecret`) must agree on `<invitee>/KEY/<ek-rand>`, and that name travels in the Data's `Name` field.
-
-2. **Key decoding and selection.** The decoder checks the packet structure and parses the private-key bytes. `importFastJoinIdentity` selects the decoded signer whose key name matches the key name in the ephemeral certificate. It verifies the *certificate signature* with the owner certificate (§5.2).
-
-3. **Keychain storage.** Both the [directory keychain](https://github.com/named-data/ndnd/blob/69b32b042a82/std/security/keychain/keychain_dir.go) and the [JS keychain](https://github.com/named-data/ndnd/blob/69b32b042a82/std/security/keychain/keychain_js.go) use `MarshalSecret` when storing a signer. The directory keychain PEM-encodes the packet for disk. Fast join uses the same packet format: `security.DecodeFile(secret)` calls `UnmarshalSecret` to recover the signer.
+Both the [directory keychain](https://github.com/named-data/ndnd/blob/69b32b042a82/std/security/keychain/keychain_dir.go) and the [JS keychain](https://github.com/named-data/ndnd/blob/69b32b042a82/std/security/keychain/keychain_js.go) use `MarshalSecret` when storing a signer. The directory keychain PEM-encodes the packet for disk. Fast join uses the same packet format: `security.DecodeFile(secret)` calls `UnmarshalSecret` to recover the signer.
 
 [`UnmarshalSecret`](https://github.com/named-data/ndnd/blob/69b32b042a82/std/security/signer/marshal.go#L66-L101) requires the signing-key content type, a signature field, nonempty content, and a name ending in `KEY/<key-id>`. It uses the signature type to select the key parser (`ParseEcc` for this P-256 key). It checks for the presence of the signature; it does not cryptographically verify the secret packet’s self-signature. Raw private-key DER alone does not supply the packet fields the decoder needs.
 
