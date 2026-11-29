@@ -395,16 +395,16 @@ The owner's `ownerSub` ([boot_sync.go:324-487](ndn/app/boot_sync.go#L324)) proce
 
 Alice's master device creates the MLS group before publishing the first workspace content. Once Bob has his final certificate, he publishes an MLS KeyPackage reference on root SVS. Alice adds him and publishes a Welcome reference and a Commit reference. Bob processes the Welcome; both devices export the same 32-byte key for the new epoch with the label `ownly/svs/aead`.
 
-Ownly protects Yjs updates, including compressed updates in history snapshots, with AES-GCM under that key. The `AeadBlock` names the group and epoch, so a device can read earlier MLS publications for which it retained an epoch key. The creator marks its epoch-zero updates `CreatorOnly` (optional TLV `0xE0`). Later members skip those updates if they lack the key and receive the state the owner republishes after admission. Certificate and MLS admission traffic can run before an epoch key is available.
+Ownly encrypts Yjs updates, including updates in history snapshots, with the current epoch key. The `AeadBlock` identifies the group and epoch. Only Alice held the key for epoch zero. Bob skips that ciphertext and reads the document state Alice republishes under the admission epoch's key. On restart, a device can also read epochs for which it retained keys locally.
 
 ---
 
 ## 6. URL, modal, and frontend flow
 
-- **Trigger:** [JoinWorkspaceModal.vue](src/components/home/JoinWorkspaceModal.vue) opens from `/join/:space/`.
+- **Trigger:** [JoinWorkspaceModal.vue](../src/components/home/JoinWorkspaceModal.vue) opens from `/join/:space/`.
 - **Detection:** parses `#fj=...` or `?fj=...` (the former is the canonical form; the latter is a fallback for chat clients that strip fragments).
 - **Form:** **Joining as** displays `inviteeIdentity`. The label is editable. Submit calls `import_fast_join_identity` and then `Workspace.join(label, name, false, null)`.
-- **Result:** the workspace dashboard opens once MLS admission is complete. If the device is still waiting, Ownly returns to the workspace list; reopen the workspace after it is admitted.
+- **Result:** Bob stays in the selected workspace while it waits for the MLS Welcome. Once his device installs the epoch key, the dashboard opens automatically. If the admission request fails, Bob can retry from the same page.
 
 The bundle URL is single-use in spirit (each issuance creates a fresh ephemeral cert) but is not replay-protected — see §8.
 
