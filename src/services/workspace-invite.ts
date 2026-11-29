@@ -4,7 +4,7 @@ import * as Y from 'yjs';
 import type { Router } from 'vue-router';
 import type { WorkspaceAPI, MlsRefPub } from '@/services/ndn';
 import type { SvsProvider } from '@/services/svs-provider';
-import type { IOwnerDeviceRecord, IProfile, IWkspStats } from '@/services/types';
+import type { IMlsKey, IOwnerDeviceRecord, IProfile, IWkspStats } from '@/services/types';
 import  { OpenMlsLiteClient, OpenMlsLiteGroup } from '@/services/openmls-lite';
 import { accountIdentityPrefix, encodeMlsIdentity, parseMlsIdentity } from '@/services/mls-identity';
 import { GlobalBus } from '@/services/event-bus';
@@ -33,6 +33,7 @@ export class WorkspaceInviteManager {
   private readonly ownerDevices: Y.Map<IOwnerDeviceRecord>;
   private mlsClient: OpenMlsLiteClient | null = null;
   private mlsGroup: OpenMlsLiteGroup | null = null;
+  private installedMlsKey?: { group: OpenMlsLiteGroup; sessionId: string };
   private mlsInitPromise: Promise<void> | null = null;
   private pendingKeyPackage: Uint8Array | null = null;
   private restoredPendingMlsClient = false;
@@ -57,13 +58,6 @@ export class WorkspaceInviteManager {
     this.inviteeProfiles = doc.getMap<IProfile>('invite-map');
     this.ownerControl = doc.getMap<string>(OWNER_CONTROL_MAP);
     this.ownerDevices = doc.getMap<IOwnerDeviceRecord>(OWNER_DEVICES_MAP);
-
-    // Only seed the owner entry from a device that is already designated as
-    // master. A fresh owner follower must first join MLS and sync the real
-    // shared invite state.
-    if (!this.inviteeProfiles.has(api.name) && this.wsmeta.owner && this.wsmeta.isMasterDevice) {
-      this.inviteeProfiles.set(api.name, { name: api.name, owner: true });
-    }
   }
 
   public static async create(
@@ -76,13 +70,14 @@ export class WorkspaceInviteManager {
 
     try {
       provider.setMlsCallbacks({
+        yjsWriteState: () => wsmeta.revoked ? 'revoked' : mgr.hasCurrentMlsKey() ? 'ready' : 'waiting',
         onMlsKpRef: async (pubs) => mgr.onMlsKpRefs(pubs),
         onMlsWelcomeRef: async (pubs) => mgr.onMlsWelcomeRefs(pubs),
         onMlsCommitRef: async (pubs) => mgr.onMlsCommitRefs(pubs),
       });
 
-      await mgr.initializeOwnerDeviceRole();
       await mgr.restoreMlsStateOnStartup();
+      await mgr.initializeOwnerDeviceRole();
       // Welcome and Commit references may have arrived while local MLS state was
       // being restored. Process them only after restoration is complete.
       await provider.activateMlsCallbacks();
@@ -235,13 +230,21 @@ export class WorkspaceInviteManager {
     }
 
     this.ownerControl.observe(this.ownerControlObserver);
-    this.maybeRegisterLocalOwnerDeviceRecord();
-
-    if (!this.sharedMasterDeviceId() && this.wsmeta.isMasterDevice) {
-      this.ownerControl.set(OWNER_MASTER_DEVICE_ID_KEY, this.wsmeta.deviceId);
+    if (this.mlsGroup) {
+      this.maybeRegisterLocalOwnerDeviceRecord();
+      if (!this.sharedMasterDeviceId() && this.wsmeta.isMasterDevice) {
+        this.ownerControl.set(OWNER_MASTER_DEVICE_ID_KEY, this.wsmeta.deviceId);
+      }
+      if (this.isMasterDevice() && !this.inviteeProfiles.has(this.api.name)) {
+        this.inviteeProfiles.set(this.api.name, { name: this.api.name, owner: true });
+      }
     }
 
     await this.syncMasterDeviceFlag();
+    if (this.mlsGroup && this.isMasterDevice() && !this.wsmeta.mlsOwnerBootstrapped) {
+      this.wsmeta.mlsOwnerBootstrapped = true;
+      await _o.stats.put(this.wsmeta.name, this.wsmeta);
+    }
   }
 
   private async syncMasterDeviceFlag(): Promise<void> {
@@ -275,6 +278,11 @@ export class WorkspaceInviteManager {
 
   public hasMlsGroup(): boolean {
     return !!this.mlsGroup;
+  }
+
+  public hasCurrentMlsKey(): boolean {
+    const key = this.installedMlsKey;
+    return !!key && this.mlsGroup === key.group && this.currentMlsSessionId() === key.sessionId;
   }
 
   public shouldAutoRecoverOwnerMls(): boolean {
@@ -501,7 +509,7 @@ export class WorkspaceInviteManager {
   /**
    * Install the workspace shared secret for the current MLS group state.
    */
-  private async rotateWorkspaceMlsKey(expectedSessionId?: string): Promise<Uint8Array> {
+  private async rotateWorkspaceMlsKey(expectedSessionId?: string, history: IMlsKey[] = []): Promise<Uint8Array> {
     const group = this.checkMlsInitialized();
     const sessionId = this.currentMlsSessionId();
     if (expectedSessionId != null && expectedSessionId !== sessionId) {
@@ -514,7 +522,21 @@ export class WorkspaceInviteManager {
       throw new Error(`Invalid MLS export key length: ${key?.length ?? 'unknown'}`);
     }
 
-    await this.api.set_encrypt_key(sessionId, key);
+    try {
+      // Each install selects the writer. Restore history only with a live group,
+      // then select the current exporter rather than a cached key.
+      for (const entry of [...history].reverse()) {
+        if (entry.sessionId !== sessionId) {
+          await this.api.set_encrypt_key(entry.sessionId, utils.fromHex(entry.mlsKey));
+        }
+      }
+      await this.api.set_encrypt_key(sessionId, key);
+      this.installedMlsKey = { group, sessionId };
+    } catch (err) {
+      this.installedMlsKey = undefined;
+      await this.api.clear_encrypt_keys();
+      throw err;
+    }
 
     const hex = utils.toHex(key);
 
@@ -526,6 +548,7 @@ export class WorkspaceInviteManager {
     this.wsmeta.mlsJoinRequested = false;
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
     await this.persistMlsState();
+    await this.provider.replayResetEdits();
     return key;
   }
 
@@ -593,16 +616,6 @@ export class WorkspaceInviteManager {
     return !!state && state.byteLength > 0;
   }
 
-  private async restoreLegacyWorkspaceKey(): Promise<void> {
-    if (!this.wsmeta.psk || !this.wsmeta.dsk) {
-      throw new Error('Cannot reset MLS state without legacy PSK+DSK fallback');
-    }
-    await this.api.set_encrypt_keys(
-      utils.fromHex(this.wsmeta.psk),
-      utils.fromHex(this.wsmeta.dsk),
-    );
-  }
-
   private async resetLocalMlsState(source: string): Promise<void> {
     console.warn(`Resetting MLS state: ${source}`);
 
@@ -622,9 +635,10 @@ export class WorkspaceInviteManager {
     this.wsmeta.ownerRecoveryHelper = undefined;
     this.wsmeta.ownerRecoveryRequestedAt = undefined;
 
+    this.provider.saveBufferedResetEdits();
+    await this.api.clear_encrypt_keys();
     await this.clearPersistedMlsState();
     await this.clearPendingMlsJoinState();
-    await this.restoreLegacyWorkspaceKey();
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
 
     if (!this.wsmeta.owner || !this.isMasterDevice()) {
@@ -654,10 +668,9 @@ export class WorkspaceInviteManager {
     this.wsmeta.mlsRecoveryPreviousDeviceId = undefined;
     this.wsmeta.ownerRecoveryHelper = undefined;
     this.wsmeta.ownerRecoveryRequestedAt = undefined;
-    this.wsmeta.dsk = null;
-    this.wsmeta.dskExch = undefined;
     this.wsmeta.revoked = true;
 
+    await this.api.clear_encrypt_keys();
     await this.clearPersistedMlsState();
     await this.clearPendingMlsJoinState();
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
@@ -691,15 +704,10 @@ export class WorkspaceInviteManager {
   }
 
   private async resumeRestoredMlsState(): Promise<void> {
-    await this.rotateWorkspaceMlsKey();
+    await this.rotateWorkspaceMlsKey(undefined, this.wsmeta.mlsKeys);
     await this.drainPendingCommitRefs();
     await this.drainPendingOwnerRecoveryKeyPackages();
     this.reconcileOwnerDeviceRegistryFromMls();
-
-    if (this.wsmeta.owner && this.isMasterDevice() && !this.wsmeta.mlsOwnerBootstrapped) {
-      this.wsmeta.mlsOwnerBootstrapped = true;
-      await _o.stats.put(this.wsmeta.name, this.wsmeta);
-    }
     this.maybeRegisterLocalOwnerDeviceRecord();
   }
 
@@ -796,6 +804,11 @@ export class WorkspaceInviteManager {
       return;
     }
 
+    if (this.isPendingCreator() || this.isMasterDevice()) {
+      await this.bootstrapOwnerMls();
+      return;
+    }
+
     // Old versions did not persist pending KeyPackage state. Allow their
     // outstanding join to be republished by the normal startup retry.
     if (this.wsmeta.mlsJoinRequested) {
@@ -839,11 +852,10 @@ export class WorkspaceInviteManager {
     this.wsmeta.ownerRecoveryHelper = undefined;
     this.wsmeta.ownerRecoveryRequestedAt = undefined;
 
-    // Keep cached MLS transport keys: they can still decrypt older content,
-    // although they cannot replace the missing MLS state machine.
+    // Retain the cached epochs for use after recovery, not as a write key.
+    await this.api.clear_encrypt_keys();
     await this.clearPersistedMlsState();
     await this.clearPendingMlsJoinState();
-    await this.restoreLegacyWorkspaceKey();
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
   }
 
@@ -880,7 +892,7 @@ export class WorkspaceInviteManager {
       this.mlsGroup = client.loadGroup(groupId);
     }
 
-    await this.rotateWorkspaceMlsKey(sessionId);
+    await this.rotateWorkspaceMlsKey(sessionId, this.wsmeta.mlsKeys);
     // Full group state is already persisted, so stale pre-join state is safe
     // to clean on the next startup if this best-effort write fails.
     await this.clearPendingMlsJoinState().catch(() => {});
@@ -1343,10 +1355,18 @@ export class WorkspaceInviteManager {
   }
 
 
+  private isPendingCreator(): boolean {
+    // join(create=true) designates the first master before it can write owner-control.
+    return this.wsmeta.owner && !!this.wsmeta.pendingSetup &&
+      !!this.wsmeta.isMasterDevice && !this.sharedMasterDeviceId();
+  }
+
   public async bootstrapOwnerMls(): Promise<void> {
     if (!this.wsmeta.owner) return;
     if (this.mlsGroup) return;
-    this.assertOwnerCanMergeMls('bootstrap MLS state');
+    if (!this.isPendingCreator()) {
+      this.assertOwnerCanMergeMls('bootstrap MLS state');
+    }
 
     // If already bootstrapped but no in-memory group, restore is required.
     if (this.wsmeta.mlsOwnerBootstrapped) {
@@ -1381,7 +1401,7 @@ export class WorkspaceInviteManager {
   public async tryInvite(invitee: IProfile): Promise<void> {
     if (!this.wsmeta.owner) throw new Error('Only owner can invite');
 
-    // Explicit MLS bootstrap at first intentional owner action.
+    // Existing workspaces may not have bootstrapped MLS yet.
     await this.bootstrapOwnerMls();
 
     if (this.inviteeProfiles.has(invitee.name)) {
@@ -1468,17 +1488,15 @@ export class WorkspaceInviteManager {
     return this.buildJoinHref(router, {
       query: {
         label: this.wsmeta.label,
-        psk: this.wsmeta.psk,
       },
     });
   }
 
   public getFastJoinLink(router: Router, invitation: FastJoinInvitation) {
     const fastJoin = serializeFastJoinBundle({
-      v: 5,
+      v: 6,
       label: this.wsmeta.label,
       wksp: this.wsmeta.name,
-      psk: this.wsmeta.psk,
       inviteeIdentity: invitation.invitee_identity,
       ownerCert: invitation.owner_cert,
       ephemeralSecret: invitation.ephemeral_secret,

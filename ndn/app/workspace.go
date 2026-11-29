@@ -3,13 +3,9 @@
 package app
 
 import (
-	"crypto/ecdh"
 	"crypto/elliptic"
-	"crypto/rand"
 	_ "embed"
-	"encoding/hex"
 	"fmt"
-	math_rand "math/rand/v2"
 	"syscall/js"
 	"time"
 
@@ -241,8 +237,6 @@ func (a *App) onAccessRequest(args ndn.InterestHandlerArgs) {
 }
 
 func (a *App) resetWorkspaceKeys() {
-	a.psk = nil
-	a.dsk = nil
 	a.aes = nil
 	a.sessionId = ""
 	a.keyRing = nil
@@ -491,28 +485,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			return jsutil.SliceToJsArray(wire), nil
 		}),
 
-		// set_encrypt_keys(psk: Uint8Array, dsk: Uint8Array): Promise<void>;
-		"set_encrypt_keys": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			a.psk = jsutil.JsArrayToSlice(p[0])
-			a.dsk = jsutil.JsArrayToSlice(p[1])
-			if len(a.psk) == 0 || len(a.dsk) == 0 {
-				return nil, fmt.Errorf("invalid keys")
-			}
-
-			symKey, err := hkdfSha256(append(a.psk, a.dsk...))
-			if err != nil {
-				return nil, err
-			}
-			// set Session ID to a static number for legacy path
-			a.sessionId = LegacySessionID
-			if err := a.installEncryptKey(a.sessionId, symKey); err != nil {
-				return nil, err
-			}
-			a.ivb = identitySigner.KeyName().Hash()
-
-			return nil, nil
-		}),
-
 		// set_encrypt_key(sessionId: string, key: Uint8Array): Promise<void>;
 		"set_encrypt_key": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			sessionID := p[0].String()
@@ -526,6 +498,12 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			}
 			a.ivb = identitySigner.KeyName().Hash()
 			a.sessionId = sessionID
+			return nil, nil
+		}),
+
+		// clear_encrypt_keys(): Promise<void>;
+		"clear_encrypt_keys": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			a.resetWorkspaceKeys()
 			return nil, nil
 		}),
 
@@ -1006,15 +984,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			// signPreCert with the cross-schema attached, for backward
 			// compatibility with the pre-fast-join flow.
 			return fast.toJs(), nil
-		}),
-
-		// wait_for_dsk(key: Uint8Array): Promise<Uint8Array>;
-		"wait_for_dsk": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			dsk, err := a.fetchDsk(client, wkspName, jsutil.JsArrayToSlice(p[0]))
-			if err != nil {
-				return nil, err
-			}
-			return jsutil.SliceToJsArray(dsk), nil
 		}),
 	}
 
@@ -1524,51 +1493,6 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(blobName.String()), nil
 		}),
 
-		// pub_dsk_request(): Promise<Uint8Array>;
-		"pub_dsk_request": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			sk, err := ecdh.X25519().GenerateKey(rand.Reader)
-			if err != nil {
-				return nil, err
-			}
-			pub := &tlv.Message{
-				DSKRequest: &tlv.DSKRequest{
-					X25519Pub: sk.PublicKey().Bytes(),
-					Expiry:    uint64(time.Now().Add(24 * time.Hour).Unix()),
-				},
-			}
-			_, state, err := alo.Publish(pub.Encode())
-			if err != nil {
-				return nil, err
-			}
-
-			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
-
-			return jsutil.SliceToJsArray(sk.Bytes()), nil
-		}),
-
-		// pub_dsk_ack(key: Uint8Array): Promise<void>;
-		"pub_dsk_ack": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			sk, err := ecdh.X25519().NewPrivateKey(jsutil.JsArrayToSlice(p[0]))
-			if err != nil {
-				return nil, err
-			}
-			pub := &tlv.Message{
-				DSKACK: &tlv.DSKACK{
-					X25519Peer: sk.PublicKey().Bytes(),
-				},
-			}
-			_, state, err := alo.Publish(pub.Encode())
-			if err != nil {
-				return nil, err
-			}
-
-			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
-
-			return nil, nil
-		}),
-
 		// pub_mls_kp_ref(invitee: string, blobName: string): Promise<string>;
 		"pub_mls_kp_ref": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			invitee := p[0].String()
@@ -1751,13 +1675,17 @@ func (a *App) SvsAloJs(
 						continue
 					}
 
-					if pmsg.AeadBlock != nil {
+					if block := pmsg.AeadBlock; block != nil {
 						// Queue only missing-key ciphertext. If this publisher already
 						// has a pending entry, queue later ciphertext as well so sequence
 						// numbers cannot overtake the blocked publication.
-						sessionID := pmsg.AeadBlock.SessionID
+						sessionID := block.SessionID
+						missingKey := a.cipherForSession(sessionID) == nil
+						if missingKey && !canWaitForKey(block) {
+							continue
+						}
 						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
-						if streamBlocked || a.cipherForSession(sessionID) == nil {
+						if streamBlocked || missingKey {
 							queuePendingDecryptPub(pub, sessionID)
 							continue
 						}
@@ -1776,49 +1704,6 @@ func (a *App) SvsAloJs(
 							"uuid":   pmsg.YjsDelta.UUID,
 							"binary": jsutil.SliceToJsArray(pmsg.YjsDelta.Binary),
 						}))
-
-					case pmsg.DSKRequest != nil:
-						if pmsg.DSKRequest.Expiry < uint64(time.Now().Unix()) {
-							continue
-						}
-
-						pub := pmsg.DSKRequest.X25519Pub
-						if pub == nil {
-							log.Warn(nil, "DSK request missing X25519 public key")
-							continue
-						}
-
-						// Randomness for some crude suppression
-						suppress := time.Duration(1+math_rand.IntN(3)) * time.Second
-
-						pubHex := hex.EncodeToString(pub)
-						a.dskReqs[pubHex] = time.AfterFunc(suppress, func() {
-							delete(a.dskReqs, pubHex)
-
-							group := alo.GroupPrefix()
-							dskRes := a.processDskRequest(client, group, pub)
-							if dskRes == nil {
-								return
-							}
-							_, state, err := alo.Publish(dskRes)
-							if err != nil {
-								log.Error(nil, "Failed to publish DSK response", "err", err)
-							}
-							jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
-						})
-
-					case pmsg.DSKACK != nil:
-						if pmsg.DSKACK.X25519Peer == nil {
-							log.Warn(nil, "DSK ACK missing X25519 public key")
-							continue
-						}
-
-						// Remove the request that matches this ACK
-						peerHex := hex.EncodeToString(pmsg.DSKACK.X25519Peer)
-						if timer, ok := a.dskReqs[peerHex]; ok {
-							timer.Stop()
-							delete(a.dskReqs, peerHex)
-						}
 
 					// Handle incoming MLS KeyPackage reference
 					case pmsg.MlsKeyPackage != nil:

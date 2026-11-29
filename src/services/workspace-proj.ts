@@ -29,6 +29,7 @@ export class WorkspaceProjManager {
   private constructor(
     private readonly wksp: WorkspaceAPI,
     private readonly root: Y.Doc,
+    public readonly rootProvider: SvsProvider,
   ) {
     this.list = this.root.getMap<IProject>('list');
 
@@ -48,7 +49,13 @@ export class WorkspaceProjManager {
     provider: SvsProvider,
   ): Promise<WorkspaceProjManager> {
     const doc = await provider.getDoc('proj');
-    return new WorkspaceProjManager(wksp, doc);
+    const manager = new WorkspaceProjManager(wksp, doc, provider);
+    provider.replayProjectDocs = async (project, uuids) => {
+      const meta = manager.list.get(project);
+      if (!meta) throw new Error(`Project ${project} not found`);
+      await manager.republishProject(meta, uuids);
+    };
+    return manager;
   }
 
   /** Destroy the project manager instance */
@@ -94,18 +101,21 @@ export class WorkspaceProjManager {
    */
   public async republishEncryptedState(): Promise<void> {
     for (const meta of this.getProjects()) {
-      const existing = this.instances.get(meta.uuid);
-      if (existing) {
-        await existing.republishEncryptedState();
-        continue;
-      }
+      await this.republishProject(meta);
+    }
+  }
 
-      const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
-      try {
-        await temp.republishEncryptedState();
-      } finally {
-        await temp.destroy();
-      }
+  private async republishProject(meta: IProject, uuids?: string[]): Promise<void> {
+    const existing = this.instances.get(meta.uuid);
+    if (existing) {
+      await existing.republishEncryptedState(uuids);
+      return;
+    }
+    const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
+    try {
+      await temp.republishEncryptedState(uuids);
+    } finally {
+      await temp.destroy();
     }
   }
 }
@@ -144,7 +154,7 @@ export class WorkspaceProj {
     manager: WorkspaceProjManager,
   ): Promise<WorkspaceProj> {
     // Start SVS for project
-    const provider = await SvsProvider.create(wksp, uuid);
+    const provider = await SvsProvider.create(wksp, uuid, manager.rootProvider);
 
     // Create root document
     const root = await provider.getDoc('root');
@@ -162,8 +172,8 @@ export class WorkspaceProj {
   /**
    * Republish the encrypted Yjs state for this project provider.
    */
-  public async republishEncryptedState(): Promise<void> {
-    await this.provider.republishEncryptedState();
+  public async republishEncryptedState(uuids?: string[]): Promise<void> {
+    await this.provider.republishEncryptedState(uuids);
   }
 
   /** Make this the active project */

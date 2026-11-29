@@ -1,23 +1,15 @@
 # Fast-Join — Design Specification
 
-**Status:** implemented on branch `dev`
-**Bundle format version:** `v: 5`
+**Bundle format version:** `v: 6`
 **Issuer-id for ephemeral certs:** `ephemeral`
 
-A single URL is sufficient to invite a brand-new device to a workspace under the designated invitee name, with the trust chain ending at the owner's identity cert (which the invitee promotes as a local trust anchor on first use, adding it to a multi-rooted trust set). The legacy PSK is carried in-band to decrypt legacy workspace content together with the DSK. **Fast-join does NOT carry a cross-schema invitation wire** — the ephemeral cert chains to a trust root via the regular LVS schema, making the cross-schema redundant. When the owner clicks **Invite**, the UI publishes a traditional invitation under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>` for each pending invitee before generating that person's fast-join link (§4.2).
+A single URL is sufficient to invite a brand-new device to a workspace under the designated invitee name, with the trust chain ending at the owner's identity cert (which the invitee promotes as a local trust anchor on first use, adding it to a multi-rooted trust set). The link carries the credentials for certificate bootstrap. The invitee obtains the workspace encryption key through MLS admission (§5.5). **Fast-join does NOT carry a cross-schema invitation wire** — the ephemeral cert chains to a trust root via the regular LVS schema, making the cross-schema redundant. When the owner clicks **Invite**, the UI publishes a traditional invitation under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>` for each pending invitee before generating that person's fast-join link (§4.2).
 
 ---
 
 ## 1. Motivation
 
-The previous invitation flow required the invitee to receive an out-of-band PSK and to trust the workspace anchor transitively through a precert signed by the owner. This had two problems:
-
-1. **PSK must be communicated out-of-band.** A new device needs the PSK together with the DSK to decrypt legacy workspace SVS state.
-2. **Trust is implicit.** The invitee trusts the workspace because the owner signed the user's precert. There is no in-band proof that the owner is who they claim to be.
-
-Fast-join fixes both: a single URL carries the owner's identity cert (in-band provenance), an ephemeral identity signed by the owner (in-band trust binding), and the legacy PSK (used with the DSK for legacy content). The cross-schema invitation wire that was originally part of the bundle is no longer needed — the ephemeral cert chains to a trust root via the regular LVS schema rule, making a fallback cross-schema redundant. The traditional invitation flow still uses the cross-schema.
-
-**Non-goals:** fast-join does not change the MLS state machine — only the trust bootstrap. It is owner-only; members cannot invite. The PSK stays in-band; rotation is a separate problem.
+Fast-join lets an owner send a new device the owner's identity certificate and an owner-signed ephemeral identity in one URL. The ephemeral certificate chains to the owner's identity certificate under the regular LVS schema. The traditional invitation flow uses a cross-schema invitation instead. Both flows use MLS for workspace publication keys.
 
 ---
 
@@ -68,10 +60,9 @@ https://ownly.work/join/<escaped-wksp>/#fj=<base64url(json-envelope)>
 ```ts
 // src/services/fast-join.ts
 type FastJoinBundle = {
-  v: 5;
+  v: 6;
   label: string;
   wksp: string;
-  psk: string; // 32-byte workspace PSK, encoded in hex
   inviteeIdentity: string;
   ownerCert: Uint8Array;
   ephemeralSecret: Uint8Array;
@@ -79,7 +70,7 @@ type FastJoinBundle = {
 };
 ```
 
-`parseFastJoinBundle` accepts only `v: 5` and requires both `inviteeIdentity` and `psk` to be nonempty. Older fast-join URLs, including v4 links, must be reissued. The fragment keeps the generated bundle out of HTTP requests.
+`parseFastJoinBundle` accepts only v6. If a link uses an older version, ask the owner to issue a new one. The fragment keeps the generated bundle out of HTTP requests.
 
 ### 2.3 The `ephemeral` issuer-id (vs `identity`)
 
@@ -316,7 +307,7 @@ Step (4) returns the three credential packets and `invitee_identity` to JS.
 
 ```ts
 const fastJoin = serializeFastJoinBundle({
-    v: 5, label, wksp, psk, inviteeIdentity: invitation.invitee_identity,
+    v: 6, label, wksp, inviteeIdentity: invitation.invitee_identity,
     ownerCert, ephemeralSecret, ephemeralCert,
 });
 const inviteHref = router.resolve({
@@ -334,22 +325,11 @@ return `${window.location.origin}${inviteHref}`;
 
 ### 5.1 Modal detection and form
 
-`JoinWorkspaceModal.vue` opens on `/join/:space/`. The watcher at [JoinWorkspaceModal.vue:96-110](src/components/home/JoinWorkspaceModal.vue#L96) detects a fast-join link:
-
-```ts
-const fast = route.query.fj ?? new URLSearchParams(route.hash.slice(1)).get('fj');
-if (typeof fast === 'string' && fast) {
-    const bundle = parseFastJoinBundle(fast);
-    fastJoin.value = bundle;
-    opts.value.name = bundle.wksp;
-    opts.value.label = bundle.label;
-    opts.value.psk = bundle.psk;
-}
-```
+[`JoinWorkspaceModal.vue`](../src/components/home/JoinWorkspaceModal.vue) opens on `/join/:space/`. When the URL contains `fj`, the modal parses the bundle and fills in its workspace name and label. If the bundle is invalid, it closes the form and asks the user for a new link.
 
 When login is required, [`LandingLogin.vue`](../src/components/landing/LandingLogin.vue) checks that the NDN name predicted from the email address or DNS domain matches `inviteeIdentity` before starting the challenge. If a local identity already exists, it also checks its name before finishing login.
 
-The join modal displays `inviteeIdentity` under **Joining as**, lets the user edit the label, and hides the workspace NDN name and PSK inputs. Submit imports the three credential packets and passes the decoded PSK to `Workspace.join`.
+The join modal displays `inviteeIdentity` under **Joining as** and lets the user edit the label. Submit imports the three credential packets and joins the workspace named in the link.
 
 ### 5.2 `import_fast_join_identity` ([identity_keys.go](../ndn/app/identity_keys.go#L361-L460))
 
@@ -375,7 +355,7 @@ Return an `identityEntry{Identity, KeyName, CertName, HasPrivate: true, Source: 
 
 ### 5.3 `Workspace.join` and the rest of the bootstrap
 
-[`Workspace.join(label, name, false, pskBuf, null)`](../src/services/workspace.ts#L679-L727) requires a 32-byte PSK and calls `join_workspace(name, false, null)`. Opening the workspace then calls `get_workspace`.
+[`Workspace.join(label, name, false, null)`](../src/services/workspace.ts) calls `join_workspace(name, false, null)`. Opening the workspace then calls `get_workspace`.
 
 `GetWorkspace` ([workspace.go:233-389](ndn/app/workspace.go#L233)):
 
@@ -411,14 +391,11 @@ The owner's `ownerSub` ([boot_sync.go:324-487](ndn/app/boot_sync.go#L324)) proce
 - The owner inserts the final cert into their local keychain, stores it in the local packet store, and publishes it back to the boot-sync SVS group.
 - Bob's `participantSub` receives the published final cert, validates it, and inserts it into Bob's keychain.
 
-### 5.5 DSK round-trip and MLS join
+### 5.5 MLS admission and workspace encryption
 
-Once Bob has the final cert:
+Alice's master device creates the MLS group before publishing the first workspace update. Once Bob has his final certificate, he publishes an MLS KeyPackage reference on root SVS. Alice adds him and publishes a Welcome reference and a Commit reference. Bob processes the Welcome; both devices export the same 32-byte key for the new epoch with the label `ownly/svs/aead`.
 
-- DSK exchange ([workspace.ts:595-628](src/services/workspace.ts#L595)): Bob posts a `DSKRequest` (X25519 ephemeral pubkey) on `/<wksp>/root/32=DSK/...`. Alice's owner-subscriber encrypts the DSK with X25519+HKDF+AES-GCM and publishes the response. Bob installs the AEAD cipher via `set_encrypt_keys(psk, dsk)`.
-- MLS key package ref published to SVS. Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])`. Bob receives the Welcome, joins the MLS group. Epoch advances.
-
-Bob's workspace is now active.
+Ownly protects Yjs updates, including compressed updates in history snapshots, with AES-GCM under that key. The `AeadBlock` names the group and epoch, so a device can read earlier MLS publications for which it retained an epoch key. The creator marks its epoch-zero updates `CreatorOnly` (optional TLV `0xE0`). Later members skip those updates if they lack the key and receive the state the owner republishes after admission. Certificate and MLS admission traffic can run before an epoch key is available.
 
 ---
 
@@ -426,8 +403,8 @@ Bob's workspace is now active.
 
 - **Trigger:** [JoinWorkspaceModal.vue](src/components/home/JoinWorkspaceModal.vue) opens from `/join/:space/`.
 - **Detection:** parses `#fj=...` or `?fj=...` (the former is the canonical form; the latter is a fallback for chat clients that strip fragments).
-- **Form:** **Joining as** displays `inviteeIdentity`. The label is editable. Submit calls `import_fast_join_identity` and then `Workspace.join(label, name, false, pskBuf, null)`.
-- **Result:** navigates to `/<wksp>/` and shows the workspace dashboard.
+- **Form:** **Joining as** displays `inviteeIdentity`. The label is editable. Submit calls `import_fast_join_identity` and then `Workspace.join(label, name, false, null)`.
+- **Result:** the workspace dashboard opens once MLS admission is complete. If the device is still waiting, Ownly returns to the workspace list; reopen the workspace after it is admitted.
 
 The bundle URL is single-use in spirit (each issuance creates a fresh ephemeral cert) but is not replay-protected — see §8.
 
@@ -440,7 +417,7 @@ The bundle URL is single-use in spirit (each issuance creates a fresh ephemeral 
 - **Alice** owns `/ndn/site/alice`. Her self-signed identity cert is `/ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>`.
 - **Bob** already has the identity `/ndn/bob.example` from the DNS challenge in §2.1. This is his first time joining the workspace.
 - **Workspace:** `/ndn/site/alice/MarketingTeam`.
-- Workspace has PSK `<psk>`, DSK `<dsk>`, MLS group epoch 1 with Alice as sole member.
+- Alice is the only member of the workspace MLS group.
 - Boot-sync SVS `/<wksp>/32=boot/32=svs/32=v=3` running, owner publisher `32=owner`. Repo at `/ndnd/ucla/repo3` is mirroring.
 
 Bob's keychain (T=0): testbed root cert, Bob's NDNCERT testbed cert, Bob's self-signed identity cert. No workspace keys.
@@ -497,7 +474,7 @@ Invitation returned to JS:
 
 ```ts
 const bundle = serializeFastJoinBundle({
-    v: 5, label, wksp, psk, inviteeIdentity: '/ndn/bob.example',
+    v: 6, label, wksp, inviteeIdentity: '/ndn/bob.example',
     ownerCert, ephemeralSecret, ephemeralCert,
 });
 // JSON-encode all fields (binaries as base64url), then base64url the whole JSON
@@ -513,7 +490,7 @@ Alice pastes the URL into a chat to Bob.
 
 ### 7.5 T = days later: Bob clicks the URL
 
-`JoinWorkspaceModal.vue` opens. The watcher detects `#fj=`, calls `parseFastJoinBundle`, sets `fastJoin.value = bundle`, prefills label/wksp/psk, and hides the NDN name and PSK inputs. Bob sees **Joining as `/ndn/bob.example`**.
+`JoinWorkspaceModal.vue` opens. It parses `#fj=`, prefills the label and workspace name, and hides the NDN name input. Bob sees **Joining as `/ndn/bob.example`**.
 
 ### 7.6 T ≈ +50 ms: Bob clicks Join
 
@@ -522,8 +499,7 @@ await ndn.api.import_fast_join_identity(
     bundle.ephemeralSecret, bundle.ephemeralCert, bundle.ownerCert,
 );
 
-const pskBuf = utils.fromHex(bundle.psk);
-await Workspace.join(label, bundle.wksp, false, pskBuf, null);
+await Workspace.join(label, bundle.wksp, false, null);
 ```
 
 ### 7.7 T ≈ +80 ms: Go-side import
@@ -575,25 +551,16 @@ Alice's [`ownerSub`](../ndn/app/boot_sync.go#L431-L465) fetches the precert name
 
 Bob's `participantSub` receives the published final cert and `keychain.InsertCert(finalCertWire)`.
 
-### 7.11 T ≈ +800 ms: DSK round-trip
-
-Bob's `findDskRoutine`:
-
-- Generates X25519 ephemeral keypair.
-- Publishes `DSKRequest{ephemeralPub}` to `/<wksp>/root/32=DSK/...`.
-- Alice's owner-subscriber responds with the DSK encrypted under X25519+HKDF+AES-GCM.
-- Bob decrypts and calls `api.set_encrypt_keys(pskBuf, dsk)`.
-
-### 7.12 T ≈ +1.5 s: MLS join
+### 7.11 MLS join
 
 - `requestMlsJoin`: publishes Bob's MLS key package ref to SVS.
-- Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])`. Bob receives the Welcome, joins the MLS group. Epoch advances 1 → 2.
+- Alice's master device calls `OpenMlsLiteGroup.addMembers([bobKp])`. Bob receives the Welcome, joins the MLS group. Both devices install the new epoch key.
 
-### 7.13 T ≈ +5 s: Bob sends "Hi Alice!"
+### 7.12 T ≈ +5 s: Bob sends "Hi Alice!"
 
-`WorkspaceChat.sendMessage` adds the message to a Y.Array. The Yjs binary update is bundled, encrypted with the epoch-2 MLS exporter secret (`ownly/svs/aead`, 32 bytes), wrapped in `AeadBlock{TLV 0xC6}`, published to SVS. Alice's SVS subscriber decrypts and applies the Yjs update. Alice sees "Hi Alice!".
+`WorkspaceChat.sendMessage` adds the message to a Y.Array. The Yjs binary update is bundled, encrypted with the current MLS exporter secret (`ownly/svs/aead`, 32 bytes), wrapped in `AeadBlock{TLV 0xC6}`, published to SVS. Alice's SVS subscriber decrypts and applies the Yjs update. Alice sees "Hi Alice!".
 
-### 7.14 Final keychain contents
+### 7.13 Final keychain contents
 
 **Bob:**
 ```
@@ -617,7 +584,7 @@ anchor/     /<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>         (pee
 
 Bob appears in Alice's dashboard. Alice can remove him via the standard member-removal flow, which calls `deletePeerIdentityEntries(bob)` to clean up his peer index entry.
 
-### 7.15 Re-visit on a fresh device (T = a week later)
+### 7.14 Re-visit on a fresh device (T = a week later)
 
 Bob opens the same link in a second browser already provisioned for `/ndn/bob.example` as in §7.1. `importFastJoinIdentity` imports the same bundled ephemeral key (`8b3f9c2e1a0d4756`) and certificate into that browser's keychain. The second device joins MLS as a separate leaf for the same NDN account.
 
@@ -641,7 +608,7 @@ The promotion of Alice's `ownerid_cert` is the load-bearing piece of fast-join: 
 | Threat | Mitigation |
 |---|---|
 | Forged bundle (attacker creates a fake bundle pointing at a workspace they don't own) | The owner cert in the bundle is self-signed; the invitee promotes it as a trust anchor. **Gap:** no check against previously-known owner cert for the same key name. See §9.1. |
-| MITM during URL sharing | TLS provides transport security. The bundle itself is not encrypted (intentional, the PSK must be readable). |
+| MITM during URL sharing | Share the link over a confidential, authenticated channel. Its fragment contains the ephemeral private key in base64url, not encrypted. |
 | Replayed bundle (same bundle used twice) | The link supplies the same ephemeral private key and certificate on every use (§9.2). |
 | Stale bundle (> 14 days old) | `import_fast_join_identity` checks `CertIsExpired` and refuses. |
 | Bundle modified in transit (attacker swaps the owner cert) | The ephemeral cert's signature is verified against the owner cert on the invitee side. If the owner cert is swapped, the signature check fails. |
@@ -649,8 +616,8 @@ The promotion of Alice's `ownerid_cert` is the load-bearing piece of fast-join: 
 
 ### 8.3 What fast-join does NOT protect
 
-- **Confidentiality of workspace content before the invitee joined.** The PSK is in the bundle. If the owner wants to revoke a previously-shared PSK, they need to rotate the workspace's AEAD key.
-- **Invitation credentials.** Anyone with the URL has the workspace PSK and the starter private key for the designated invitee.
+- **Previously shared content.** Removing a member advances the MLS epoch. It cannot erase content or epoch keys the member already has. A current member can republish existing documents under the current epoch.
+- **Invitation credentials.** Anyone with the URL has the starter private key for the designated invitee.
 - **Repudiation.** Once the invitee joins, they have the same access as any other member. No time-limited access.
 
 ---
@@ -671,27 +638,21 @@ Proper fix: compare the incoming owner cert against `peerIdentityEntries` (and r
 
 ### 9.2 Bundle replay
 
-Accepting the link does not consume it. Reopening it supplies the same ephemeral private key and certificate for the designated invitee (§7.15).
+Accepting the link does not consume it. Reopening it supplies the same ephemeral private key and certificate for the designated invitee (§7.14).
 
-### 9.3 PSK leakage
-
-The PSK travels in the bundle in cleartext. Anyone who gets the bundle has the PSK. By design (the invitee needs it to decrypt old content), but the PSK should be rotated whenever a fast-join invitee is removed. A future improvement: omit the PSK and have the invitee receive it via the DSK round-trip after joining, requiring a workspace-wide re-encryption.
-
-### 9.4 Invitation validity
+### 9.3 Invitation validity
 
 The [bundled ephemeral certificate](../ndn/app/identity_keys.go#L245-L252) expires 14 days after issuance. Its expiry does not revoke the [traditional cross-schema invitation](../ndn/app/workspace.go#L436-L449) published in §4.2, which expires 50 years after issuance. [Resending the link](../src/services/workspace-invite.ts#L1439-L1446) issues a fresh bundle without republishing the traditional invitation.
 
-V3 carried the cross-schema invitation in the bundle. V4 removed that field: the ephemeral certificate chains to the owner's promoted `ownerid_cert`, so the regular schema validates the precert without a cross-schema. V5 rejects both v3 and v4 bundles.
+### 9.4 No bundle signature
 
-### 9.5 No bundle signature
+The owner signs the ephemeral certificate. The JSON fields `wksp`, `label`, and `inviteeIdentity` are unsigned. Login checks the name in `inviteeIdentity`, and the importer independently derives the identity from the certificate. The join flow does not compare the two names. A COSE Sign1 over the bundle using the owner's identity key would cover these fields.
 
-The owner signs the ephemeral certificate. The JSON fields `wksp`, `psk`, and `inviteeIdentity` are unsigned. Login checks the name in `inviteeIdentity`, and the importer independently derives the identity from the certificate. The join flow does not compare the two names. A COSE Sign1 over the bundle using the owner's identity key would cover these fields.
-
-### 9.6 No owner cert expiry vs latest version check
+### 9.5 No owner cert expiry vs latest version check
 
 `import_fast_join_identity` checks `CertIsExpired` but doesn't check that the owner cert is the latest version. A revoked cert would still be accepted if not explicitly revoked in the keychain. Trust-schema doesn't have CRLs; the only mitigation is the in-band peer index.
 
-### 9.7 The `ephemeral` issuer-id rename
+### 9.6 The `ephemeral` issuer-id rename
 
 The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 for the rationale (separate fast-join records, keychain UI clarity, disjoint LVS rules). Implementation:
 
@@ -704,7 +665,7 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 
 **Build impact:** `schema.tlv` must be recompiled from `schema.trust` using the python-ndn `lvs` compiler. See [ownly-trust-schema-build](../.claude/projects/-Users-tianyuan-Documents-Work-ownly/memory/ownly-trust-schema-build.md) for the build procedure (Python venv at `/tmp/ownly-schema-build/venv`, then `rm -rf` to clean up).
 
-**Bundle version:** v4 removed the cross-schema invitation field. V5 retains the three binary credentials and requires the designated `inviteeIdentity` alongside `label`, `wksp`, and `psk`.
+**Bundle version:** see [§2.2](#22-url-shape) for the current fields and supported versions.
 
 ---
 
@@ -732,7 +693,7 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 - [schema.tlv](ndn/app/schema.tlv) — compiled binary, embedded via `//go:embed`.
 
 **TypeScript (`src/`):**
-- [services/fast-join.ts](../src/services/fast-join.ts) — bundle serialization (`v: 5`).
+- [services/fast-join.ts](../src/services/fast-join.ts) — bundle serialization (`v: 6`).
 - [services/workspace-invite.ts:1413-1446](../src/services/workspace-invite.ts#L1413-L1446) — `tryInviteWithFastJoin` and `resendFastInvite`.
 - [services/workspace-invite.ts:1476-1504](../src/services/workspace-invite.ts#L1476-L1504) — `getFastJoinLink` and `buildJoinHref`.
 - [services/workspace-invite.ts:177-186](src/services/workspace-invite.ts#L177) — `deletePeerIdentityEntries`.
@@ -755,7 +716,7 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 - **Precert**: a 14-day cert (`/<wksp>/<user>/KEY/<kid>/pre/<v>`) signed by the user's identity or ephemeral key. Legacy joins may attach a `CrossSchema` field; fast joins do not. Submitted to boot-sync for owner to re-sign as the final user cert.
 - **Cross-schema**: a signed NDN Data packet carrying rules that authorise a key from outside the LVS trust schema to participate in the workspace. Attached to precerts to make them validatable.
 - **Peer index**: a `cert → group → published` map, persisted via JS callbacks under `/local/peer-identities`. Tracks which peer certs have been published to which boot-sync groups.
-- **Bundle**: the JSON-envelope + base64url-encoded set of three binary fields (owner cert, ephemeral secret, ephemeral cert) plus workspace metadata (label, wksp, psk) and `inviteeIdentity`, embedded in a URL fragment. Version `v: 5`.
+- **Bundle**: the JSON-envelope + base64url-encoded set of three binary fields (owner cert, ephemeral secret, ephemeral cert) plus workspace metadata (`label`, `wksp`) and `inviteeIdentity`, embedded in a URL fragment. Version `v: 6`.
 - **PromoteAnchor**: the `TrustConfig.PromoteAnchor` operation that installs a self-signed cert as a local trust root. Adds to a multi-rooted set (any root can validate a chain). The key step that lets fast-join work without testbed chaining, but not the only source of trust — the testbed root is always present too.
 - **Master / Follower device**: in multi-device mode, only one owner device (the master) can perform MLS-mutating actions; followers forward to the master via directed Interests.
 - **Issuer-id**: the second-to-last component of an NDN cert name (e.g. `identity`, `ephemeral`, `pre`, `anchor`, `self`). The LVS schema uses this to classify certs.
@@ -763,4 +724,4 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 
 ---
 
-*Bundle format: v5. The envelope includes the designated invitee name alongside the workspace metadata and the three credential packets.*
+*Bundle format: v6. The envelope includes the designated invitee name alongside the workspace metadata and the three credential packets.*

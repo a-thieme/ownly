@@ -6,6 +6,12 @@ Secure decentralized workspace built over the [Named Data Networking](https://na
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Website](https://img.shields.io/website?url=https%3A%2F%2Fownly.work)](https://ownly.work)
 
+## Workspace encryption
+
+Each MLS epoch supplies the AES-GCM key for document and chat updates. Fast-join links carry the credentials for admission; the device gets its encryption key from MLS. Ask the owner to reissue links from older versions. Devices can read history for MLS epochs whose keys they retained. This version cannot decrypt history encrypted with PSK/DSK.
+
+In the browser, reopen a pending workspace after admission. The headless exporter waits up to five minutes for admission after it sends a KeyPackage.
+
 ## Development Setup
 
 It is recommended to use [VSCode](https://code.visualstudio.com/) with the following extensions:

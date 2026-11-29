@@ -11,7 +11,7 @@ import { GlobalBus } from '@/services/event-bus';
 import * as utils from '@/utils/index';
 import { Toast } from '@/utils/toast';
 
-import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
+import type { WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
 import type { Router } from 'vue-router';
 import type { IWkspStats } from '@/services/types';
 
@@ -25,6 +25,8 @@ declare global {
   // eslint-disable-next-line no-var
   var ActiveWorkspaceSetup: { name: string; promise: Promise<Workspace> } | null;
 }
+
+export class MlsAdmissionPendingError extends Error {}
 
 /**
  * Workspace service
@@ -103,21 +105,6 @@ export class Workspace {
         throw err;
       }
 
-      // Check if we have the encryption keys
-      if (!metadata.psk) {
-        throw new Error('Missing PSK, cannot start workspace');
-      }
-      if (!metadata.dsk) {
-        await Workspace.findDskRoutine(metadata, api);
-      }
-      await api.set_encrypt_keys(utils.fromHex(metadata.psk), utils.fromHex(metadata.dsk!));
-
-      if (metadata.mlsKeys?.length) {
-        for (const entry of [...metadata.mlsKeys].reverse()) {
-          await api.set_encrypt_key(entry.sessionId, utils.fromHex(entry.mlsKey));
-        }
-      }
-
       // Build the root provider without starting network delivery. MLS state
       // and callbacks must be ready before Welcome or Commit refs can arrive.
       provider = await SvsProvider.createPaused(api, 'root');
@@ -162,7 +149,7 @@ export class Workspace {
         try {
           await inviteManager.requestMlsJoin();
         } catch (e) {
-          // keep workspace usable; retry next startup
+          // No write key until admission; retry next startup.
           console.warn('Failed to publish MLS key package ref', e);
           metadata.mlsJoinRequested = false;
           await _o.stats.put(metadata.name, metadata);
@@ -563,7 +550,7 @@ export class Workspace {
   /**
    * Setup workspace from URL parameter.
    * @param space Workspace name from URL
-   * @returns Workspace object or null if not found
+   * @returns Workspace ready for editing; a pending join stays active to receive its Welcome
    */
   public static async setup(space: string): Promise<Workspace> {
     if (!space) {
@@ -586,6 +573,14 @@ export class Workspace {
     metadata.lastAccess = Date.now();
     _o.stats.put(space, metadata); // background
 
+    const workspace = await Workspace.getOrStart(metadata);
+    if (!workspace.invite.hasCurrentMlsKey()) {
+      throw new MlsAdmissionPendingError('Waiting for MLS admission. Reopen this workspace once your device is admitted.');
+    }
+    return workspace;
+  }
+
+  private static async getOrStart(metadata: IWkspStats): Promise<Workspace> {
     // Start workspace if not already active
     if (
       globalThis.ActiveWorkspace?.metadata.name === metadata.name &&
@@ -673,30 +668,16 @@ export class Workspace {
    * @param label Display name
    * @param wksp Workspace name
    * @param create Create the workspace if it does not exist
-   * @param psk Pre-shared key for encryption
    * @param payload App-defined payload passed to boot sync; pass null when unused
    */
   public static async join(
     label: string,
     wksp: string,
     create: boolean,
-    psk: Uint8Array | null,
     payload: Uint8Array | null,
   ): Promise<string> {
     const metadata = await _o.stats.get(wksp);
     if (metadata && !metadata.revoked) throw new Error('You have already joined this workspace');
-
-    // Generate or validate PSK
-    if (create) {
-      psk = new Uint8Array(32);
-      globalThis.crypto.getRandomValues(psk);
-    } else if (psk?.length !== 32) {
-      throw new Error('Invalid PSK length != 32');
-    }
-
-    // Generate DSK if creating a new workspace
-    const dsk = create ? new Uint8Array(32) : null;
-    if (create && dsk) globalThis.crypto.getRandomValues(dsk);
 
     // Join workspace - this will check invitation etc.
     const finalName = await ndn.api.join_workspace(wksp, create, payload);
@@ -719,54 +700,9 @@ export class Workspace {
       revoked: undefined,
       deviceId: globalThis.crypto.randomUUID(),
       isMasterDevice: create && isOwner,
-      psk: utils.toHex(psk),
-      dsk: dsk ? utils.toHex(dsk) : null,
     });
 
     return finalName;
-  }
-
-  /**
-   * Routine to get the DSK key if it is not already present.
-   *
-   * @param metadata Metadata of the workspace
-   * @param api Workspace API
-   *
-   * @throws Error if DSK key cannot be obtained
-   */
-  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI) {
-    // Start the root SVS group without subscribing
-    // This will allow us to publish the DSK key request
-    let rootSvs: SvsAloApi | null = null;
-
-    try {
-      const { svs } = await SvsProvider.createComponents(api, 'root');
-      rootSvs = svs;
-      await rootSvs.start();
-
-      if (!metadata.dskExch) {
-        const dskExch = await rootSvs.pub_dsk_request();
-        metadata.dskExch = utils.toHex(dskExch);
-
-        // Persist the key exchange key so that this process can be asynchronous
-        await globalThis._o.stats.put(metadata.name, metadata);
-      }
-
-      // Wait for DSK key or throw error
-      const dskExch = utils.fromHex(metadata.dskExch);
-      const dsk = await api.wait_for_dsk(dskExch);
-
-      // Persist the DSK key
-      metadata.dsk = utils.toHex(dsk);
-      await globalThis._o.stats.put(metadata.name, metadata);
-
-      // Acknowledge the DSK key
-      await rootSvs.pub_dsk_ack(dskExch);
-    } catch (e) {
-      throw new Error(`No DSK, try again later when others are online: ${e}`);
-    } finally {
-      await rootSvs?.stop();
-    }
   }
 
   private static async ensureDeviceMetadata(metadata: IWkspStats): Promise<void> {
