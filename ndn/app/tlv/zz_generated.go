@@ -376,10 +376,6 @@ func (encoder *AeadBlockEncoder) Init(value *AeadBlock) {
 		l += uint(enc.TLNum(len(value.Ciphertext)).EncodingLength())
 		l += uint(len(value.Ciphertext))
 	}
-	if value.CreatorOnly {
-		l += 1
-		l += 1
-	}
 	encoder.Length = l
 
 }
@@ -411,12 +407,6 @@ func (encoder *AeadBlockEncoder) EncodeInto(value *AeadBlock, buf []byte) {
 		copy(buf[pos:], value.Ciphertext)
 		pos += uint(len(value.Ciphertext))
 	}
-	if value.CreatorOnly {
-		buf[pos] = byte(224)
-		pos += 1
-		buf[pos] = byte(0)
-		pos += 1
-	}
 }
 
 func (encoder *AeadBlockEncoder) Encode(value *AeadBlock) enc.Wire {
@@ -434,7 +424,6 @@ func (context *AeadBlockParsingContext) Parse(reader enc.WireView, ignoreCritica
 	var handled_SessionID bool = false
 	var handled_IV bool = false
 	var handled_Ciphertext bool = false
-	var handled_CreatorOnly bool = false
 
 	progress := -1
 	_ = progress
@@ -487,13 +476,6 @@ func (context *AeadBlockParsingContext) Parse(reader enc.WireView, ignoreCritica
 					value.Ciphertext = make([]byte, l)
 					_, err = reader.ReadFull(value.Ciphertext)
 				}
-			case 224:
-				if true {
-					handled = true
-					handled_CreatorOnly = true
-					value.CreatorOnly = true
-					err = reader.Skip(int(l))
-				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -520,9 +502,6 @@ func (context *AeadBlockParsingContext) Parse(reader enc.WireView, ignoreCritica
 	}
 	if !handled_Ciphertext && err == nil {
 		value.Ciphertext = nil
-	}
-	if !handled_CreatorOnly && err == nil {
-		value.CreatorOnly = false
 	}
 
 	if err != nil {

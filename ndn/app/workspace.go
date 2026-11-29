@@ -1681,8 +1681,11 @@ func (a *App) SvsAloJs(
 						// numbers cannot overtake the blocked publication.
 						sessionID := block.SessionID
 						missingKey := a.cipherForSession(sessionID) == nil
-						if missingKey && !canWaitForKey(block) {
-							continue
+						if missingKey {
+							// A Welcome never supplies the creator's epoch-zero key.
+							if epoch, ok := mlsSessionEpoch(sessionID); !ok || epoch == 0 {
+								continue
+							}
 						}
 						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
 						if streamBlocked || missingKey {

@@ -14,22 +14,17 @@ import (
 	enc "github.com/named-data/ndnd/std/encoding"
 )
 
-func isMLSSessionID(id string) bool {
+func mlsSessionEpoch(id string) (uint64, bool) {
 	group, suffix, ok := strings.Cut(id, ":")
 	if !ok || group == "" {
-		return false
+		return 0, false
 	}
-	_, err := strconv.ParseUint(suffix, 10, 64)
-	return err == nil
-}
-
-// A Welcome never gives a new member the creator's epoch-zero key.
-func canWaitForKey(b *tlv.AeadBlock) bool {
-	return isMLSSessionID(b.SessionID) && !(b.CreatorOnly && strings.HasSuffix(b.SessionID, ":0"))
+	epoch, err := strconv.ParseUint(suffix, 10, 64)
+	return epoch, err == nil
 }
 
 func (a *App) installEncryptKey(sessionID string, key []byte) error {
-	if !isMLSSessionID(sessionID) {
+	if _, ok := mlsSessionEpoch(sessionID); !ok {
 		return fmt.Errorf("expected an MLS group:epoch session ID")
 	}
 	block, err := aes.NewCipher(key)
@@ -78,10 +73,9 @@ func (a *App) encryptPub(pub *tlv.Message, seq uint64) (*tlv.Message, error) {
 
 	return &tlv.Message{
 		AeadBlock: &tlv.AeadBlock{
-			SessionID:   a.sessionId,
-			IV:          iv,
-			Ciphertext:  ciphertext,
-			CreatorOnly: strings.HasSuffix(a.sessionId, ":0"),
+			SessionID:  a.sessionId,
+			IV:         iv,
+			Ciphertext: ciphertext,
 		},
 	}, nil
 }

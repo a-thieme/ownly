@@ -28,8 +28,6 @@ type AeadBlock struct {
 	IV []byte `tlv:"0xC8"`
 	//+field:binary
 	Ciphertext []byte `tlv:"0xCA"`
-	//+field:bool
-	CreatorOnly bool `tlv:"0xE0"`
 }
 
 type YjsDelta struct {
