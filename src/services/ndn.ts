@@ -126,6 +126,8 @@ export interface WorkspaceAPI {
   start(): Promise<void>;
   /** Stop the workspace */
   stop(): Promise<void>;
+  /** Publish an owner request to restart a member's boot sync */
+  restart_member_boot_sync(member: string): Promise<void>;
 
   /** Produce an NDN object under a given name */
   produce(name: string, data: Uint8Array): Promise<void>;

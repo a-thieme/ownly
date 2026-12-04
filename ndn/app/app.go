@@ -61,7 +61,8 @@ type App struct {
 	// Tracks boot sync groups we have already joined to avoid duplicates
 	bootSyncs map[string]bool
 
-	// Active boot owner session (owners open one workspace at a time)
+	// Active boot session (one workspace at a time).
+	bootLifecycleMu sync.Mutex
 	bootSyncSession *bootSyncSession
 
 	// Optional app-defined payload to publish with participant boot sync join.

@@ -1231,6 +1231,11 @@ export class WorkspaceInviteManager {
     };
   }
 
+  public async restartMemberBootSync(name: string): Promise<void> {
+    this.assertOwnerCanMergeMls('restart member boot sync');
+    await this.api.restart_member_boot_sync(name);
+  }
+
   public async removeMember(name: string): Promise<void> {
     if (!this.wsmeta.owner) throw new Error('Only workspace owner can remove members');
     this.assertOwnerCanMergeMls('remove members');

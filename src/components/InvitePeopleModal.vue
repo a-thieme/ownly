@@ -145,6 +145,11 @@
                   title="Generate a new fast-join link for this person">
                   <FontAwesomeIcon :icon="faShare" />
                 </button>
+                <button class="button invitee-list-action" v-if="canManageMembers && !item.owner && !item.pending"
+                  :disabled="restartingBootSync === item.name" @click="restartBootSync(item.name)"
+                  title="Restart this member's boot sync" aria-label="Restart member boot sync">
+                  <FontAwesomeIcon :icon="faRotateRight" />
+                </button>
                 <button class="button invitee-list-action" v-if="item.pending" @click="removeInvitee(item.name)"
                   title="Remove this pending invitee">
                   <FontAwesomeIcon :icon="faXmark" />
@@ -194,7 +199,7 @@ import { Workspace } from '@/services/workspace';
 import { Toast } from '@/utils/toast';
 import type { IProfile } from '@/services/types';
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
-import { faCheck, faClipboard, faCopy, faShare, faUserMinus, faXmark } from '@fortawesome/free-solid-svg-icons';
+import { faCheck, faClipboard, faCopy, faRotateRight, faShare, faUserMinus, faXmark } from '@fortawesome/free-solid-svg-icons';
 
 const props = defineProps({
   show: {
@@ -216,6 +221,7 @@ const invitees = ref([] as IProfile[]);
 const pendingInvitees = ref([] as IProfile[]);
 const pendingRequests = ref([] as IProfile[]);
 const removingMember = ref<string | null>(null);
+const restartingBootSync = ref<string | null>(null);
 type FastInviteLink = { name: string; email?: string; label?: string; href: string };
 const fastInviteLinks = ref([] as FastInviteLink[]);
 const MAX_BATCH = 100;
@@ -339,6 +345,21 @@ function markRequestHandled(name: string) {
   )
   if (idx != -1) _access_requests[idx][2] = true
   pendingRequests.value = pendingRequests.value.filter(a => a.name != name)
+}
+
+async function restartBootSync(name: string) {
+  if (!wksp.value || !canManageMembers.value || restartingBootSync.value) {
+    return;
+  }
+  restartingBootSync.value = name;
+  try {
+    await wksp.value.invite.restartMemberBootSync(name);
+    Toast.success(`Boot sync restart requested for ${name}`);
+  } catch (err) {
+    Toast.error(`Failed to request a boot sync restart: ${err}`);
+  } finally {
+    restartingBootSync.value = null;
+  }
 }
 
 // Remove an invitee from the pending list

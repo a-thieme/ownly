@@ -1,6 +1,8 @@
 //go:generate gondn_tlv_gen
 package tlv
 
+import "github.com/named-data/ndnd/std/types/optional"
+
 type Message struct {
 	//+field:struct:AeadBlock
 	AeadBlock *AeadBlock `tlv:"0xC6"`
@@ -25,6 +27,8 @@ type Message struct {
 	MlsCommit *MlsBlobRef `tlv:"0xDA"`
 	//+field:struct:MlsBlobRef
 	MlsWelcome *MlsBlobRef `tlv:"0xDC"`
+	//+field:string:optional
+	BootRestart optional.Optional[string] `tlv:"0xDE"`
 }
 
 type AeadBlock struct {

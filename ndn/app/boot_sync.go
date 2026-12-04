@@ -3,6 +3,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/named-data/ndnd/std/log"
 	"github.com/named-data/ndnd/std/ndn"
 	spec "github.com/named-data/ndnd/std/ndn/spec_2022"
+	svsps "github.com/named-data/ndnd/std/ndn/svs_ps"
 	"github.com/named-data/ndnd/std/security"
 	sig "github.com/named-data/ndnd/std/security/signer"
 	ndn_sync "github.com/named-data/ndnd/std/sync"
@@ -46,6 +48,9 @@ func (a *App) NewBootSyncAlo(client ndn.Client, nodeName, group enc.Name, initia
 }
 
 func (a *App) startBootSyncAlo(client ndn.Client, alo *ndn_sync.SvsALO, routes []enc.Name) error {
+	if err := alo.Start(); err != nil {
+		return err
+	}
 	for _, route := range routes {
 		client.AnnouncePrefix(ndn.Announcement{
 			Name:   route,
@@ -57,7 +62,7 @@ func (a *App) startBootSyncAlo(client ndn.Client, alo *ndn_sync.SvsALO, routes [
 		a.NotifyRepoJoin(client, alo.GroupPrefix(), alo.DataPrefix(), false)
 	})
 
-	return alo.Start()
+	return nil
 }
 
 func (a *App) publishPendingBootPeers() {
@@ -225,16 +230,19 @@ func (a *App) handleBootIdentityCert(data ndn.Data, dataWire enc.Wire) {
 	log.Info(a, "Accepted boot peer identity cert", "name", data.Name())
 }
 
-func (a *App) participantSub(client ndn.Client) error {
-	if a.bootSyncSession == nil || a.bootSyncSession.alo == nil {
-		return fmt.Errorf("Boot sync need to start first")
-	}
-
+func (a *App) participantSub(client ndn.Client, session *bootSyncSession, member enc.Name) error {
 	ownerName, _ := enc.NameFromStr("32=owner")
-	a.bootSyncSession.alo.SubscribePublisher(ownerName, func(pub ndn_sync.SvsPub) {
+	return session.alo.SubscribePublisher(ownerName, func(pub ndn_sync.SvsPub) {
 		// Parsing
 		data, _, err := spec.Spec{}.ReadData(enc.NewWireView(pub.Content))
 		if err != nil {
+			// Only the owner publisher can send this command; its Data is
+			// authenticated by the existing boot-group trust rules.
+			msg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), false)
+			if err == nil && msg.BootRestart.GetOr("") == member.String() {
+				// Stop waits for the subscription callback to return.
+				go a.restartParticipantBoot(client, session, member, pub)
+			}
 			return
 		}
 
@@ -269,6 +277,69 @@ func (a *App) participantSub(client ndn.Client) error {
 		}
 		log.Info(a, "Inserted and stored final cert", "name", data.Name())
 	})
+}
+
+// Keep the consumed command's sequence number so it cannot restart the new instance again.
+func bootRestartState(wire enc.Wire, now uint64) (enc.Wire, error) {
+	state, err := svsps.ParseInstanceState(enc.NewWireView(wire), false)
+	if err != nil {
+		return nil, err
+	}
+	state.BootstrapTime = max(now, state.BootstrapTime+1)
+	return state.Encode(), nil
+}
+
+func (a *App) restartParticipantBoot(client ndn.Client, old *bootSyncSession, member enc.Name, pub ndn_sync.SvsPub) {
+	a.bootLifecycleMu.Lock()
+	defer a.bootLifecycleMu.Unlock()
+	if a.bootSyncSession != old {
+		return
+	}
+	if err := a.replaceParticipantBoot(client, old, member, pub); err != nil {
+		log.Warn(a, "Failed to restart participant boot sync", "err", err)
+	}
+}
+
+func (a *App) replaceParticipantBoot(client ndn.Client, old *bootSyncSession, member enc.Name, pub ndn_sync.SvsPub) error {
+	state, err := bootRestartState(pub.State, uint64(time.Now().Unix()))
+	if err != nil {
+		return err
+	}
+	alo, routes, err := a.NewBootSyncAlo(client, member, old.group, state)
+	if err != nil {
+		return err
+	}
+	next := &bootSyncSession{group: old.group, alo: alo}
+	if err := a.participantSub(client, next, member); err != nil {
+		return err
+	}
+	if err := old.alo.Stop(); err != nil {
+		return err
+	}
+	// The new instance retains the multicast sync prefix and advertises a new Data prefix.
+	client.WithdrawPrefix(old.alo.DataPrefix(), nil)
+	a.bootSyncSession = next
+	// Stop signals the SVS goroutine; its deferred handler detach can finish after Stop returns.
+	for attempt := 0; ; attempt++ {
+		err = a.startBootSyncAlo(client, alo, routes)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ndn.ErrMultipleHandlers) || attempt == 10 {
+			a.bootSyncSession = nil
+			delete(a.bootSyncs, "boot-pub:"+old.group.String())
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Announce the new incarnation even when no new precert is needed.
+	name, persisted, err := alo.Publish(pub.Content)
+	if err != nil {
+		a.PersistBootState(state)
+		return err
+	}
+	a.PersistBootState(persisted)
+	log.Info(a, "Restarted participant boot sync", "name", name)
 	return nil
 }
 
@@ -304,7 +375,7 @@ func (a *App) StartBootSyncParticipant(client ndn.Client, wkspName, userName enc
 		log.Warn(a, "Failed to update peer publish index for group", "group", wkspName, "err", err)
 	}
 	// Subscribe to updates
-	err = a.participantSub(client)
+	err = a.participantSub(client, a.bootSyncSession, userName)
 	if err != nil {
 		return fail(err)
 	}
@@ -399,6 +470,11 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 
 		// Case 2: participant boot-join payload (strict TLV)
 		msg, err := tlv.ParseMessage(enc.NewWireView(content), true)
+		if err == nil && msg.BootRestart.GetOr("") == pub.Publisher.String() {
+			a.PersistBootState(pub.State)
+			log.Info(a, "Member restarted boot sync", "name", pub.DataName)
+			return
+		}
 		if err == nil && msg != nil && msg.BootJoin != nil {
 			preCertName, err := enc.NameFromBytes(msg.BootJoin.PreCertFullName)
 			if err != nil || preCertName == nil {
