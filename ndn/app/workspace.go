@@ -379,7 +379,10 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 	})
 	// Reorder function calls to ensure key prefixes get registered first
 	time.Sleep(100 * time.Millisecond)
-	if err = bootSyncFunc(); err != nil {
+	a.bootLifecycleMu.Lock()
+	err = bootSyncFunc()
+	a.bootLifecycleMu.Unlock()
+	if err != nil {
 		err = fmt.Errorf("Failed to start boot sync: %w", err)
 		return
 	}
@@ -553,9 +556,8 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				client.WithdrawPrefix(mlsRstReqPrefix, nil)
 			}
 
-			if err := client.Stop(); err != nil {
-				return nil, err
-			}
+			a.bootLifecycleMu.Lock()
+			defer a.bootLifecycleMu.Unlock()
 			bootGroup := wkspName.Append(enc.NewKeywordComponent("boot"))
 			if a.bootSyncSession != nil && a.bootSyncSession.group.Equal(bootGroup) && a.bootSyncSession.alo != nil {
 				_ = a.bootSyncSession.alo.Stop()
@@ -569,6 +571,9 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				delete(a.bootSyncs, "boot-owner:"+bootGroup.String())
 				delete(a.bootSyncs, "boot-pub:"+bootGroup.String())
 				a.bootSyncSession = nil
+			}
+			if err := client.Stop(); err != nil {
+				return nil, err
 			}
 			jsutil.ReleaseMap(workspaceJs)
 			return nil, nil
@@ -945,6 +950,27 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 
 			// Create JS API for SVS ALO
 			return a.SvsAloJs(client, svsAlo, p[2])
+		}),
+
+		"restart_member_boot_sync": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if !isOwner || len(p) != 1 {
+				return nil, fmt.Errorf("Restarting member boot sync requires an owner and a member name")
+			}
+			member, err := enc.NameFromStr(p[0].String())
+			if err != nil || len(member) == 0 {
+				return nil, fmt.Errorf("Invalid member name")
+			}
+			a.bootLifecycleMu.Lock()
+			defer a.bootLifecycleMu.Unlock()
+			session := a.bootSyncSession
+			if session == nil || !session.group.Equal(wkspName.Append(enc.NewKeywordComponent("boot"))) {
+				return nil, fmt.Errorf("Workspace boot sync is not active")
+			}
+			_, state, err := session.alo.Publish((&tlv.Message{BootRestart: optional.Some(member.String())}).Encode())
+			if err == nil {
+				a.PersistBootState(state)
+			}
+			return nil, err
 		}),
 
 		// sign_and_pub_invitation(invitee: string): Promise<Uint8Array>;
