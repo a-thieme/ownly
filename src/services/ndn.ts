@@ -5,6 +5,7 @@ import * as Y from 'yjs';
 import { StoreDexie, type StoreJS } from '@/services/database/store_js';
 import { KeyChainDexie, type KeyChainJS } from '@/services/database/keychain_js';
 import { GlobalBus } from '@/services/event-bus';
+import { installDiagHook } from '@/services/diagnostics/events';
 import type { FastJoinInvitation } from '@/services/fast-join';
 
 /* eslint-disable no-var */
@@ -209,7 +210,14 @@ export interface SvsAloApi {
 
   /** Set SVS ALO subscription callbacks */
   subscribe(params: {
-    on_yjs_delta: SvsAloSub<{ uuid: string; binary: Uint8Array }>;
+    on_yjs_delta: SvsAloSub<{
+      uuid: string;
+      binary: Uint8Array;
+      /** Diagnostics-only provenance (decimal strings); absent in older WASM builds */
+      diag_publisher?: string;
+      diag_boot_time?: string;
+      diag_seq_num?: string;
+    }>;
     on_mls_kp_ref?: SvsAloSub<MlsRefPub>;
     on_mls_welcome_ref?: SvsAloSub<MlsRefPub>;
     on_mls_commit_ref?: SvsAloSub<MlsRefPub>;
@@ -284,6 +292,7 @@ class NDNService {
 
   private async initBackend(): Promise<NDNAPI> {
     // Provide JS APIs
+    installDiagHook();
     globalThis._ndnd_store_js = new StoreDexie('store');
     const keychainShim = new KeyChainDexie();
     globalThis._ndnd_keychain_js = keychainShim;

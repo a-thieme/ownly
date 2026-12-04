@@ -1428,6 +1428,15 @@ func (a *App) SvsAloJs(
 			if err != nil {
 				return nil, err
 			}
+			diagEvent("published", map[string]any{
+				"group":     alo.SyncPrefix().String(),
+				"type":      "yjs_delta",
+				"doc_uuid":  pub.YjsDelta.UUID,
+				"bytes":     len(pub.YjsDelta.Binary),
+				"data_name": name.String(),
+				"boot_time": diagU64(alo.BootTime()),
+				"seq_num":   diagU64(alo.SeqNo()),
+			})
 
 			// Persist state
 			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
@@ -1747,6 +1756,9 @@ func (a *App) SvsAloJs(
 				for _, pub := range pubs {
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
 					if err != nil {
+						dfields := diagPubFields(alo.SyncPrefix(), pub)
+						dfields["error"] = err.Error()
+						diagEvent("parse_failed", dfields)
 						log.Error(nil, "Failed to parse publication", "err", err)
 						continue
 					}
@@ -1758,23 +1770,41 @@ func (a *App) SvsAloJs(
 						sessionID := pmsg.AeadBlock.SessionID
 						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
 						if streamBlocked || a.cipherForSession(sessionID) == nil {
+							dfields := diagPubFields(alo.SyncPrefix(), pub)
+							dfields["session_id"] = sessionID
+							dfields["ordered_behind_pending"] = streamBlocked
+							diagEvent("decrypt_queued", dfields)
 							queuePendingDecryptPub(pub, sessionID)
 							continue
 						}
 					}
 
+					encrypted := pmsg.AeadBlock != nil
 					pmsg, err = a.decryptPub(pmsg)
 					if err != nil {
+						dfields := diagPubFields(alo.SyncPrefix(), pub)
+						dfields["error"] = err.Error()
+						diagEvent("decrypt_failed", dfields)
 						log.Error(nil, "Failed to decrypt publication", "err", err)
 						continue
 					}
+					dfields := diagPubFields(alo.SyncPrefix(), pub)
+					dfields["encrypted"] = encrypted
 
 					// All possible message type conversions listed here
 					switch {
 					case pmsg.YjsDelta != nil:
+						dfields["type"] = "yjs_delta"
+						dfields["doc_uuid"] = pmsg.YjsDelta.UUID
+						dfields["bytes"] = len(pmsg.YjsDelta.Binary)
+						diagEvent("dispatched", dfields)
 						yjsDeltas.Call("push", js.ValueOf(map[string]any{
 							"uuid":   pmsg.YjsDelta.UUID,
 							"binary": jsutil.SliceToJsArray(pmsg.YjsDelta.Binary),
+							// Diagnostics-only provenance; consumers may ignore it.
+							"diag_publisher": pub.Publisher.String(),
+							"diag_boot_time": diagU64(pub.BootTime),
+							"diag_seq_num":   diagU64(pub.SeqNum),
 						}))
 
 					case pmsg.DSKRequest != nil:
@@ -1940,6 +1970,10 @@ func (a *App) SvsAloJs(
 
 			// Subscribe to the SVS instance
 			alo.SubscribePublisher(enc.Name{}, func(pub ndn_sync.SvsPub) {
+				dfields := diagPubFields(alo.SyncPrefix(), pub)
+				dfields["is_snapshot"] = pub.IsSnapshot
+				dfields["content_bytes"] = pub.Content.Length()
+				diagEvent("alo_delivered", dfields)
 				retryPendingDecryptPubs()
 
 				if !pub.IsSnapshot {
@@ -1962,6 +1996,9 @@ func (a *App) SvsAloJs(
 							BootTime:  pub.BootTime,
 							SeqNum:    entry.SeqNo,
 						}
+						efields := diagPubFields(alo.SyncPrefix(), snapshotPub)
+						efields["snapshot_data_name"] = pub.DataName.String()
+						diagEvent("snapshot_entry", efields)
 
 						msg, parseErr := tlv.ParseMessage(enc.NewWireView(entry.Content), true)
 						if parseErr == nil && (msg.MlsWelcome != nil || msg.MlsCommit != nil) {
@@ -1986,6 +2023,10 @@ func (a *App) SvsAloJs(
 				} else {
 					// Save the newest cursor in memory, but do not commit it while data
 					// remains queued. A restart will then refetch the unresolved range.
+					diagEvent("state_persist_deferred", map[string]any{
+						"group":   alo.SyncPrefix().String(),
+						"pending": len(pendingDecryptPubs),
+					})
 					deferredSvsState = append(deferredSvsState[:0], pub.State.Join()...)
 				}
 

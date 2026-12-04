@@ -7,6 +7,7 @@ import type { AwarenessApi, SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPing
 import type { AwarenessLocalState } from '@/services/types';
 import type { ProjDb } from '@/services/database/proj_db';
 import { Bundler } from "@/utils/bundler.ts";
+import { diagRecord } from '@/services/diagnostics/events';
 
 /**
  * Yjs documents backed by an SVS sync group.
@@ -192,6 +193,17 @@ export class SvsProvider {
   private async startInternal(): Promise<void> {
     if (!this.subscribed) await this.svs.subscribe({
       on_yjs_delta: async (pubs) => {
+        const group = this.diagGroup();
+        for (const pub of pubs) {
+          diagRecord('js', 'yjs_received', {
+            group,
+            doc_uuid: pub.uuid,
+            bytes: pub.binary.length,
+            publisher: pub.diag_publisher ?? null,
+            boot_time: pub.diag_boot_time ?? null,
+            seq_num: pub.diag_seq_num ?? null,
+          });
+        }
         try {
           // Persist the updates to database
           await this.persist(
@@ -219,8 +231,10 @@ export class SvsProvider {
                 Y.applyUpdateV2(doc, update, this);
               }
             }, this);
+            diagRecord('js', 'yjs_applied', { group, doc_uuid: uuid, updates: applyList.length });
           }
         } catch (e) {
+          diagRecord('js', 'yjs_apply_failed', { group, error: String(e) });
           console.error('Failed to apply update', e);
         }
       },
@@ -264,6 +278,22 @@ export class SvsProvider {
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+  }
+
+  /** SVS group name used to join diagnostics events. */
+  private diagGroup(): string {
+    return this.svs.sync_prefix;
+  }
+
+  /** Read-only runtime view for workspace diagnostics. */
+  public diagnostics() {
+    return {
+      sync_prefix: this.svs.sync_prefix,
+      data_prefix: this.svs.data_prefix,
+      started: this.started,
+      names: () => this.svs.names(),
+      docs: new Map(this.docs),
+    };
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
@@ -333,6 +363,7 @@ export class SvsProvider {
     let bundler = this.bundlers.get(uuid);
     if (!bundler) {
       bundler = new Bundler(Y.mergeUpdatesV2,async (update) => {
+        diagRecord('js', 'yjs_publish_queued', { group: this.diagGroup(), doc_uuid: uuid, bytes: update.length });
         // Publish update to SVS
         await this.svs.pub_yjs_delta(uuid, update);
         // Persist the update to IndexedDB
@@ -487,6 +518,13 @@ export class SvsProvider {
   private async persist(updates: { uuid: string; update: Uint8Array }[]) {
     const utime = utils.monotonicEpoch();
     const id = await this.db.updatePutAll(updates.map((update) => ({ ...update, utime })));
+    diagRecord('js', 'yjs_persisted', {
+      group: this.diagGroup(),
+      doc_uuids: updates.map((u) => u.uuid),
+      rows: updates.length,
+      last_row_id: id,
+      utime,
+    });
 
     // Mark the document as dirty
     for (const { uuid } of updates) {
@@ -536,6 +574,7 @@ export class SvsProvider {
           const utime = utils.monotonicEpoch();
           await this.db.updatePutAll([{ uuid, utime, update: merged }]);
           await this.db.updateDeleteTill(uuid, maxId);
+          diagRecord('js', 'yjs_compacted', { group: this.diagGroup(), doc_uuid: uuid, merged_rows: updates.length, max_row_id: maxId });
         }
       }
 
