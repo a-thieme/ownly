@@ -87,14 +87,6 @@ export class WorkspaceProjManager {
     return proj;
   }
 
-  /** Loaded project instances (read-only view for diagnostics). */
-  public diagnosticsLoaded() {
-    return Array.from(this.instances.values()).map((proj) => ({
-      project: proj.uuid,
-      ...proj.diagnostics(),
-    }));
-  }
-
   /**
    * Republish the encrypted Yjs state for every project provider.
    * Existing project instances are reused; unopened projects are loaded
@@ -159,11 +151,6 @@ export class WorkspaceProj {
 
     // Create project object
     return new WorkspaceProj(uuid, name, root, provider, manager);
-  }
-
-  /** Runtime provider view for diagnostics. */
-  public diagnostics() {
-    return this.provider.diagnostics();
   }
 
   /** Destroy the project instance */

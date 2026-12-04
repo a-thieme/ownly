@@ -141,7 +141,7 @@
           <li>
             <a :class="{ 'is-disabled': isExportingDiagnostics }" @click="downloadDiagnostics">
               <FontAwesomeIcon class="mr-1" :icon="faFileZipper" size="sm" />
-              Download workspace diagnostics
+              Download workspace snapshot
             </a>
           </li>
           <li>
@@ -692,13 +692,13 @@ async function downloadDiagnostics() {
   }
 
   isExportingDiagnostics.value = true;
-  const progress = Toast.loading('Collecting workspace diagnostics...');
+  const progress = Toast.loading('Collecting workspace snapshot...');
   try {
-    const { downloadWorkspaceDiagnostics } = await import('@/services/diagnostics/download');
-    const fileName = await downloadWorkspaceDiagnostics(wksp);
+    const { downloadWorkspaceSnapshot } = await import('@/services/diagnostics/download');
+    const fileName = await downloadWorkspaceSnapshot(wksp.metadata.name, wksp.username);
     await progress.success(`Saved ${fileName}`);
   } catch (err) {
-    await progress.error(`Failed to export diagnostics: ${err}`);
+    await progress.error(`Failed to export snapshot: ${err}`);
   } finally {
     isExportingDiagnostics.value = false;
   }

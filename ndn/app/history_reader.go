@@ -97,15 +97,11 @@ func (c *historyExpiryClient) Consume(name enc.Name, callback func(ndn.ConsumeSt
 func (c *historyExpiryClient) ConsumeExt(args ndn.ConsumeExtArgs) {
 	args.OnCertExpired = c.onCertExpired
 	onComplete := args.Callback
-	requested := args.Name.String()
 	args.Callback = func(status ndn.ConsumeState) {
-		err := status.Error()
-		if err != nil {
+		if err := status.Error(); err != nil {
 			log.Warn(nil, "History object fetch failed", "name", status.Name(), "err", err)
 		}
-		diagFetchResult(requested, status.Name(), err)
 		onComplete(status)
 	}
-	diagEvent("fetch_start", map[string]any{"name": requested})
 	c.Client.ConsumeExt(args)
 }

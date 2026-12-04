@@ -33,7 +33,6 @@ export default defineConfig({
         'util',
         'crypto',
         'path',
-        'url',
       ],
     },
   },

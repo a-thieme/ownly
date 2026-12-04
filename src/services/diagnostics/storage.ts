@@ -1,35 +1,17 @@
-import type { IWkspStats } from '@/services/types';
-import type { FsSyncEntry, UpdateEntry } from '@/services/database/proj_db';
+/** A stored row exactly as returned by the database driver. */
+export type RawRow = Record<string, unknown>;
 
 /**
- * Read-only access to one project database.
- * Implementations must never create, upgrade or write databases.
+ * Read-only access to locally stored Ownly data.
+ * Implementations must never create, upgrade, write or delete databases.
  */
-export interface DiagProjDbReader {
-  /** State table rows (type and raw bytes) */
-  stateAll(): Promise<{ type: string; state: Uint8Array }[]>;
-  /** All Yjs update rows sorted by id */
-  updatesAll(): Promise<UpdateEntry[]>;
-  /** All fs_sync rows */
-  fsSyncAll(): Promise<FsSyncEntry[]>;
-  close(): Promise<void>;
-}
-
-/** Read-only view of locally stored Ownly data used by the diagnostics exporter. */
-export interface DiagStorage {
+export interface SnapshotStorage {
   /** 'indexeddb' (browser) or 'sqlite' (headless Node) */
   readonly kind: string;
-  /** Workspace stats entry, or undefined if absent */
-  getStats(name: string): Promise<IWkspStats | undefined>;
-  /** Persisted boot-sync state for a group, or undefined if absent */
-  getBootState(group: string): Promise<Uint8Array | undefined>;
-  /** Existing project database names for a workspace slug (`<slug>-root`, `<slug>-<nanoid>`) */
-  listProjDbs(slug: string): Promise<string[]>;
-  /** Open an existing project database read-only; null if it does not exist */
-  openProjDb(name: string): Promise<DiagProjDbReader | null>;
-}
-
-export function projDbPattern(slug: string): RegExp {
-  const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${esc}-(root|.{21})$`);
+  /** Existing database names matching a pattern */
+  listDbs(pattern: RegExp): Promise<string[]>;
+  /** All rows of a table; null if the database or table does not exist */
+  readTable(db: string, table: string): Promise<RawRow[] | null>;
+  /** One row by primary key; null if absent */
+  readRow(db: string, table: string, keyColumn: string, key: string): Promise<RawRow | null>;
 }

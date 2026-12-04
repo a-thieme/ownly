@@ -14,7 +14,6 @@ import { Toast } from '@/utils/toast';
 import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
 import type { Router } from 'vue-router';
 import type { IWkspStats } from '@/services/types';
-import type { DiagLiveSource } from '@/services/diagnostics/exporter';
 
 /**
  * We keep an active instance of the open workspace.
@@ -547,16 +546,6 @@ export class Workspace {
    * This currently returns the names in the root svs group;
    * this may not include everyone, e.g. if they never published.
    */
-  /** In-memory state of this running workspace for diagnostics export. */
-  public diagnosticsLive(): DiagLiveSource {
-    return {
-      node_name: this.api.name,
-      group: this.api.group,
-      active_project: this.proj.active?.uuid ?? null,
-      providers: [{ project: 'root', ...this.provider.diagnostics() }, ...this.proj.diagnosticsLoaded()],
-    };
-  }
-
   public async getMembers(): Promise<string[]> {
     return await this.provider.svs.names();
   }
