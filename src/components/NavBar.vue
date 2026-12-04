@@ -147,7 +147,7 @@
           <li v-if="showAdvancedSettings">
             <a :class="{ 'is-disabled': isExportingDiagnostics }" @click="downloadDiagnostics">
               <FontAwesomeIcon class="mr-1" :icon="faFileZipper" size="sm" />
-              Download diagnostics
+              Diagnostics
             </a>
           </li>
           <li v-if="showAdvancedSettings">
