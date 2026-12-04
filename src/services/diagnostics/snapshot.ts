@@ -55,10 +55,12 @@ Nothing is collected during normal operation; nothing is decoded or derived.
   boot-state key) and slug, storage kind, \`context\` (environment, build,
   local username/identity name, router connection state, when directly
   readable), \`databases[]\` (name, storage location, project id, table JSONL
-  paths and row counts; \`null\` = table/db absent), \`errors[]\` (read
-  failures), \`omitted[]\`.
+  paths and row counts; \`null\` = table/db absent), \`skipped_databases[]\`
+  (local databases whose workspace ownership is ambiguous and were not read),
+  \`errors[]\` (read failures), \`omitted[]\`.
 - \`stats.json\`: allow-listed workspace stats fields (no key material).
-- \`boot_state.json\` + \`.bin\`: persisted boot-sync row for the group.
+- \`boot_state.json\` + \`.bin\`: persisted boot-sync row, keyed by
+  \`manifest.boot_group\` (\`<workspace>/32=boot\`).
 - \`db/<index>/<table>.jsonl\`: one JSON object per exported row in store
   order. The manifest maps these paths to local database names:
   \`<slug>-root\` for the workspace root and \`<slug>-<21 chars>\` for a
@@ -155,17 +157,28 @@ export async function exportWorkspaceSnapshot(opts: SnapshotOptions): Promise<Ui
 
   // Persisted boot-sync state (IndexedDB 'ownly-boot'.state keyed by group; SQLite boot_state.group_name).
   const bootTable = storage.kind === 'sqlite' ? 'boot_state' : 'state';
+  const bootGroup = `${workspace}/32=boot`;
   const bootRow = await attempt(`ownly-boot/${bootTable}`, () =>
-    storage.readRow('ownly-boot', bootTable, 'group_name', workspace),
+    storage.readRow('ownly-boot', bootTable, 'group_name', bootGroup),
   );
   if (bootRow) {
     await add('boot_state.json', JSON.stringify(await externalize(bootRow, 'boot_state'), null, 2));
   }
 
   const databases = [];
-  const dbNames =
+  const skipped: { name: string; reason: string }[] = [];
+  const candidates =
     (await attempt('list databases', () => storage.listDbs(new RegExp(`^${esc}-(root|.{21})$`)))) ??
     [];
+  const dbNames = [];
+  for (const db of candidates) {
+    // `<slug>-<16 chars>-root` is also the root database of a child workspace.
+    if (db !== `${slug}-root` && db.endsWith('-root')) {
+      skipped.push({ name: db, reason: 'ambiguous workspace ownership' });
+      continue;
+    }
+    dbNames.push(db);
+  }
   for (const [index, db] of dbNames.entries()) {
     const tables: Record<string, { path: string; rows: number } | null> = {};
     for (const table of PROJ_TABLES) {
@@ -209,7 +222,9 @@ export async function exportWorkspaceSnapshot(opts: SnapshotOptions): Promise<Ui
         context: opts.context,
         stats: stats ? 'stats.json' : null,
         boot_state: bootRow ? 'boot_state.json' : null,
+        boot_group: bootGroup,
         databases,
+        skipped_databases: skipped,
         errors,
         omitted: OMITTED,
       },

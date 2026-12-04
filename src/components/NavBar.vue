@@ -291,6 +291,7 @@ import AddProjectModal from './AddProjectModal.vue';
 
 import { GlobalBus } from '@/services/event-bus';
 import { Toast } from '@/utils/toast';
+import { downloadWorkspaceSnapshot } from '@/services/diagnostics/download';
 
 import type { IChatChannel, IOwnerDeviceRecord, IProject, IProjectFile } from '@/services/types';
 import InvitePeopleModal from './InvitePeopleModal.vue';
@@ -694,7 +695,6 @@ async function downloadDiagnostics() {
   isExportingDiagnostics.value = true;
   const progress = Toast.loading('Collecting workspace snapshot...');
   try {
-    const { downloadWorkspaceSnapshot } = await import('@/services/diagnostics/download');
     const fileName = await downloadWorkspaceSnapshot(wksp.metadata.name, wksp.username);
     await progress.success(`Saved ${fileName}`);
   } catch (err) {
