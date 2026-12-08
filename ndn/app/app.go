@@ -45,13 +45,8 @@ type App struct {
 	trust *security.TrustConfig
 
 	// Encryption keys
-	psk []byte
-	dsk []byte
 	aes cipher.Block
 	ivb uint64
-
-	// Pending DSK requests -> cancel function
-	dskReqs map[string]*time.Timer
 
 	// Session ID
 	sessionId string
@@ -96,7 +91,6 @@ func NewApp() *App {
 		keychain:       kc,
 		historyLogID:   historyLogScopeID,
 		historySenders: make(map[string]*historySender),
-		dskReqs:        make(map[string]*time.Timer),
 		bootSyncs:      make(map[string]bool),
 		joinPayloads:   make(map[string][]byte),
 	}
@@ -124,7 +118,6 @@ func NewNodeApp() *App {
 	a := &App{
 		store:        store,
 		keychain:     kc,
-		dskReqs:      make(map[string]*time.Timer),
 		bootSyncs:    make(map[string]bool),
 		joinPayloads: make(map[string][]byte),
 	}

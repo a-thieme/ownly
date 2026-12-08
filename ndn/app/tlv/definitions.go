@@ -6,12 +6,6 @@ type Message struct {
 	AeadBlock *AeadBlock `tlv:"0xC6"`
 	//+field:struct:YjsDelta
 	YjsDelta *YjsDelta `tlv:"0xC8"`
-	//+field:struct:DSKRequest
-	DSKRequest *DSKRequest `tlv:"0xCA"`
-	//+field:struct:DSKResponse
-	DSKResponse *DSKResponse `tlv:"0xCC"`
-	//+field:struct:DSKACK
-	DSKACK *DSKACK `tlv:"0xCE"`
 	//+field:struct:RefreshPing
 	RefreshPing *RefreshPing `tlv:"0xD0"`
 	//+field:struct:RefreshPong
@@ -41,25 +35,6 @@ type YjsDelta struct {
 	UUID string `tlv:"0x478"`
 	//+field:binary
 	Binary []byte `tlv:"0x4B0"`
-}
-
-type DSKRequest struct {
-	//+field:binary
-	X25519Pub []byte `tlv:"0x578"`
-	//+field:natural
-	Expiry uint64 `tlv:"0x57A"`
-}
-
-type DSKResponse struct {
-	//+field:binary
-	X25519Peer []byte `tlv:"0x57A"`
-	//+field:binary
-	Ciphertext []byte `tlv:"0x57C"`
-}
-
-type DSKACK struct {
-	//+field:binary
-	X25519Peer []byte `tlv:"0x57A"`
 }
 
 type RefreshPing struct {

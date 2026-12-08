@@ -2,22 +2,48 @@ import * as Y from 'yjs';
 import * as awareProto from 'y-protocols/awareness.js';
 
 import * as utils from '@/utils';
+import { GlobalBus } from '@/services/event-bus';
 
 import type { AwarenessApi, SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub, SvsAloSub, MlsRefPub } from '@/services/ndn';
 import type { AwarenessLocalState } from '@/services/types';
-import type { ProjDb } from '@/services/database/proj_db';
+import type { ProjDb, UpdateEntry } from '@/services/database/proj_db';
 import { Bundler } from "@/utils/bundler.ts";
 
 /**
  * Yjs documents backed by an SVS sync group.
  */
 type MlsRefHandler = (pubs: MlsRefPub[]) => Promise<void>;
+type YjsWriteState = 'ready' | 'waiting' | 'revoked';
+type ResetDocs = Record<string, string[]>; // SVS group -> locally edited document UUIDs
+const RESET_DOCS = 'mls/reset-edits/v1';
+
+function reportResetSaveError(err: unknown) {
+  GlobalBus.emit('wksp-error', new Error(`Failed to save edits during MLS reset: ${err}`));
+}
+
+function mergeSavedUpdates(updates: UpdateEntry[]): Uint8Array {
+  if (updates.length === 0) {
+    return new Uint8Array();
+  }
+  if (updates.length === 1) {
+    return updates[0].update;
+  }
+  return Y.mergeUpdatesV2(updates.map(({ update }) => update));
+}
 
 export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
   private readonly bundlers = new Map<string, Bundler>;
   private readonly aware = new Map<string, awareProto.Awareness>();
+
+  // All project providers share the root's key check and durable replay index.
+  private readonly root: SvsProvider;
+  private yjsWriteState: () => YjsWriteState = () => 'waiting';
+  private readonly buffered = new Set<Bundler>();
+  private resetWork: Promise<void> = Promise.resolve();
+  private readonly resetSaves = new Map<Promise<void>, string>(); // in-flight save -> local document
+  public replayProjectDocs?: (project: string, uuids: string[]) => Promise<void>;
 
   private readonly persistDirty = new Set<string>();
   private lastCompaction = 0;
@@ -43,13 +69,19 @@ export class SvsProvider {
     private readonly db: ProjDb,
     private readonly wksp: WorkspaceAPI,
     public readonly svs: SvsAloApi,
-  ) {}
+    private readonly project: string,
+    root?: SvsProvider,
+  ) {
+    this.root = root ?? this;
+  }
 
   public setMlsCallbacks(cb: {
+    yjsWriteState?: () => YjsWriteState;
     onMlsKpRef?: MlsRefHandler;
     onMlsWelcomeRef?: MlsRefHandler;
     onMlsCommitRef?: MlsRefHandler;
   }) {
+    if (cb.yjsWriteState) this.yjsWriteState = cb.yjsWriteState;
     if (cb.onMlsKpRef) this.onMlsKpRef = cb.onMlsKpRef;
     if (cb.onMlsWelcomeRef) this.onMlsWelcomeRef = cb.onMlsWelcomeRef;
     if (cb.onMlsCommitRef) this.onMlsCommitRef = cb.onMlsCommitRef;
@@ -92,8 +124,8 @@ export class SvsProvider {
    * @param wksp Workspace API
    * @param project Project name
    */
-  public static async create(wksp: WorkspaceAPI, project: string): Promise<SvsProvider> {
-    const provider = await SvsProvider.createPaused(wksp, project);
+  public static async create(wksp: WorkspaceAPI, project: string, root?: SvsProvider): Promise<SvsProvider> {
+    const provider = await SvsProvider.createPaused(wksp, project, root);
     try {
       await provider.start();
       return provider;
@@ -106,25 +138,7 @@ export class SvsProvider {
   }
 
   /** Create a provider whose local database is ready but whose SVS loop is paused. */
-  public static async createPaused(wksp: WorkspaceAPI, project: string): Promise<SvsProvider> {
-    const { db, svs } = await SvsProvider.createComponents(wksp, project);
-    return new SvsProvider(db, wksp, svs);
-  }
-
-  /**
-   * Create the SVS instance for the provider.
-   * The SVS instance will not be started.
-   *
-   * @param wksp Workspace API
-   * @param project Project name
-   */
-  public static async createComponents(
-    wksp: WorkspaceAPI,
-    project: string,
-  ): Promise<{
-    db: ProjDb;
-    svs: SvsAloApi;
-  }> {
+  public static async createPaused(wksp: WorkspaceAPI, project: string, root?: SvsProvider): Promise<SvsProvider> {
     const slug = utils.escapeUrlName(wksp.group);
     const db = new _o.ProjDb(`${slug}-${project}`);
 
@@ -137,7 +151,7 @@ export class SvsProvider {
       },
     );
 
-    return { db, svs };
+    return new SvsProvider(db, wksp, svs, project, root);
   }
 
   /**
@@ -151,6 +165,8 @@ export class SvsProvider {
     // If destruction races startup, wait until start settles before stopping
     // the Go wrapper and closing its database.
     await this.startPromise?.catch(() => {});
+
+    await (this === this.root ? this.resetWork : Promise.allSettled(this.resetSaves.keys()));
 
     try {
       // Older checked-in WASM builds block if stop() is called before start().
@@ -264,6 +280,10 @@ export class SvsProvider {
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+    if (this === this.root) {
+      // Restoring a key before SVS starts skips replay. Retry here for the root and its projects.
+      await this.replayResetEdits();
+    }
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
@@ -302,23 +322,92 @@ export class SvsProvider {
    * @param uuid UUID of the document
    */
   public async exportDocSnapshot(uuid: string): Promise<Uint8Array> {
-    const updates = await this.db.updateGetAll(uuid);
-    if (updates.length === 0) return new Uint8Array();
-    if (updates.length === 1) return updates[0].update;
-    return Y.mergeUpdatesV2(updates.map((update) => update.update));
+    return mergeSavedUpdates(await this.db.updateGetAll(uuid));
   }
 
   /**
-   * Republish the merged encrypted Yjs history of every persisted document in
-   * this SVS group.
+   * Republish the selected documents, or the full group for a history refresh.
    */
-  public async republishEncryptedState(): Promise<void> {
-    const uuids = await this.db.updateListUUID();
-    for (const uuid of uuids) {
-      const merged = await this.exportDocSnapshot(uuid);
-      if (!(merged instanceof Uint8Array) || merged.byteLength === 0) continue;
+  public async republishEncryptedState(uuids?: string[]): Promise<void> {
+    for (const uuid of uuids ?? (await this.db.updateListUUID())) {
+      const updates = await this.db.updateGetAll(uuid);
+      // The replay index is written first. An interrupted first save can leave a UUID with no rows.
+      if (updates.length === 0) {
+        continue;
+      }
+      const merged = mergeSavedUpdates(updates);
+      if (!(merged instanceof Uint8Array) || merged.byteLength === 0) {
+        if (uuids) throw new Error(`Missing saved edits for ${uuid}`);
+        continue;
+      }
+      if (this.root.yjsWriteState() !== 'ready') {
+        throw new Error('Cannot publish Yjs without a current MLS key');
+      }
       await this.svs.pub_yjs_delta(uuid, merged);
     }
+  }
+
+  /** Drain already accepted typing without making MLS control wait for project storage. */
+  public saveBufferedResetEdits(): void {
+    for (const bundler of this.buffered) {
+      void bundler.issue().catch(reportResetSaveError);
+    }
+  }
+
+  /** Serialize the shared index so a replay acknowledgment cannot erase a concurrent save. */
+  private withResetDocs(task: (docs: ResetDocs) => Promise<void>): Promise<void> {
+    const run = this.resetWork.then(async () => {
+      const saved = await this.stateGet(RESET_DOCS);
+      await task(saved?.length ? utils.unbyteify<ResetDocs>(saved) : {});
+    });
+    this.resetWork = run.catch(() => {});
+    return run;
+  }
+
+  public async replayResetEdits(): Promise<void> {
+    if (!this.started || this.destroyed || this.yjsWriteState() !== 'ready') return;
+    await this.withResetDocs(async (docs) => {
+      for (const [project, uuids] of Object.entries(docs)) {
+        if (this.yjsWriteState() !== 'ready') return;
+        if (project === this.project) {
+          await this.republishEncryptedState(uuids);
+        } else if (this.replayProjectDocs) {
+          await this.replayProjectDocs(project, uuids);
+        } else {
+          continue;
+        }
+        delete docs[project];
+        await this.statePut(RESET_DOCS, utils.byteify(docs));
+      }
+    }).catch((err) => {
+      GlobalBus.emit('wksp-error', new Error(`Failed to publish edits saved during MLS reset: ${err}`));
+    });
+  }
+
+  private async writeLocalUpdate(uuid: string, update: Uint8Array): Promise<void> {
+    const root = this.root;
+    switch (root.yjsWriteState()) {
+      case 'revoked': return;
+      case 'waiting': {
+        const save = root.withResetDocs(async (docs) => {
+          const uuids = docs[this.project] ??= [];
+          if (!uuids.includes(uuid)) {
+            uuids.push(uuid);
+            await root.statePut(RESET_DOCS, utils.byteify(docs));
+          }
+          await this.persist([{ uuid, update }]);
+        });
+        this.resetSaves.set(save, uuid);
+        return save.finally(() => this.resetSaves.delete(save));
+      }
+      case 'ready':
+        await this.svs.pub_yjs_delta(uuid, update);
+        await this.persist([{ uuid, update }]);
+    }
+  }
+
+  private resetSavesFor(uuid: string): Promise<void>[] {
+    return [...this.resetSaves].filter(([, doc]) => doc === uuid).map(([save]) => save);
   }
 
   /**
@@ -330,17 +419,11 @@ export class SvsProvider {
     let doc = this.docs.get(uuid);
     if (doc) return doc;
 
-    let bundler = this.bundlers.get(uuid);
-    if (!bundler) {
-      bundler = new Bundler(Y.mergeUpdatesV2,async (update) => {
-        // Publish update to SVS
-        await this.svs.pub_yjs_delta(uuid, update);
-        // Persist the update to IndexedDB
-        return await this.persist([{ uuid, update }]);
-      });
-      // save doc-specific bundler
-      this.bundlers.set(uuid, bundler);
-    }
+    const bundler = new Bundler(Y.mergeUpdatesV2, (update) => {
+      this.root.buffered.delete(bundler);
+      return this.writeLocalUpdate(uuid, update);
+    });
+    this.bundlers.set(uuid, bundler);
     // create new document since it doesn't already exist
     doc = new Y.Doc();
     this.docs.set(uuid, doc);
@@ -353,12 +436,18 @@ export class SvsProvider {
       // Ignore updates from self
       if (origin === this) return;
 
-      // Add update to the bundler which will eventually publish to SVS and store in IndexedDB
+      // Without a key, save immediately: this editor may close before another debounce.
+      if (this.root.yjsWriteState() !== 'ready') {
+        // Yjs doesn't await event listeners; report an immediate save failure to the editor.
+        return this.writeLocalUpdate(uuid, update).catch(reportResetSaveError);
+      }
+      this.root.buffered.add(bundler);
       await bundler.produce(update);
     });
 
     // Cleanup on document destroy
     doc.once('destroy', () => {
+      this.root.buffered.delete(bundler);
       bundler.dispose();
       this.docs.delete(uuid);
       this.bundlers.delete(uuid);
@@ -375,6 +464,7 @@ export class SvsProvider {
    * @param uuid UUID of the document
    */
   public async readInto(doc: Y.Doc, uuid: string): Promise<void> {
+    await Promise.all(this.resetSavesFor(uuid));
     const updates = await this.db.updateGetAll(uuid);
     doc.transact(() => {
       for (const update of updates) {
@@ -415,8 +505,12 @@ export class SvsProvider {
 
   // Flush a doc's pending Yjs bundle to IndexedDB and SVS
   public async flushDoc(uuid: string): Promise<void> {
+    const pending = this.resetSavesFor(uuid);
     const bundler = this.bundlers.get(uuid);
-    if (bundler) await bundler.issue();
+    if (bundler && (this.root.buffered.has(bundler) || this.root.yjsWriteState() === 'ready')) {
+      pending.push(bundler.issue());
+    }
+    await Promise.all(pending);
   }
 
   /**

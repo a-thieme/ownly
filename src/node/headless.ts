@@ -19,7 +19,7 @@ import { getOriginPrivateDirectory } from 'file-system-access';
 import nodeAdapter from 'file-system-access/lib/adapters/node.js';
 
 import ndn from '../services/ndn';
-import { Workspace } from '../services/workspace';
+import { MlsAdmissionPendingError, Workspace } from '../services/workspace';
 import * as utils from '../utils';
 
 async function loadServices() {
@@ -50,10 +50,26 @@ async function loadGoEnvironment() {
 async function setupWorkspace(wkspName: string): Promise<Workspace> {
   // Join the workspace if not already joined
   const wkspMeta = await globalThis._o.stats.get(wkspName);
-  if (!wkspMeta) await Workspace.join(wkspName, wkspName, false, null, null);
+  if (!wkspMeta) await Workspace.join(wkspName, wkspName, false, null);
 
-  // Setup the workspace
-  return await Workspace.setup(utils.escapeUrlName(wkspName));
+  try {
+    return await Workspace.setup(utils.escapeUrlName(wkspName));
+  } catch (err) {
+    const workspace = globalThis.ActiveWorkspace;
+    if (!(err instanceof MlsAdmissionPendingError) || !workspace) {
+      throw err;
+    }
+
+    // Keep the existing receiver alive for one KeyPackage retry interval.
+    const deadline = Date.now() + 5 * 60_000;
+    while (!workspace.invite.hasCurrentMlsKey()) {
+      if (!workspace.metadata.mlsJoinRequested || Date.now() >= deadline) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return workspace;
+  }
 }
 
 async function main() {

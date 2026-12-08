@@ -47,7 +47,7 @@
       </StepItem>
 
       <StepItem :number="3" title="Fill in Details">
-        Fill in the <strong>Dashboard Label</strong>, <strong>NDN Name</strong>, and <strong>Pre-Shared Key</strong> fields.
+        Fill in the <strong>Dashboard Label</strong> and <strong>NDN Name</strong> fields.
         <template #visual>
           <DemoJoinWorkspaceModal />
         </template>

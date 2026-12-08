@@ -6,10 +6,9 @@ export type FastJoinInvitation = {
 };
 
 export type FastJoinBundle = {
-  v: 5;
+  v: 6;
   label: string;
   wksp: string;
-  psk: string;
   // The NDN name the inviter designated for the invitee. Surfaced in the
   // join modal so the user can see who they are joining as before clicking
   // through; also used to verify the bundle's ephemeral cert chains to the
@@ -65,10 +64,10 @@ export function serializeFastJoinBundle(bundle: FastJoinBundle): string {
 
 export function parseFastJoinBundle(input: string): FastJoinBundle {
   const json = JSON.parse(new TextDecoder().decode(base64UrlToBytes(input))) as JsonFastJoinBundle;
-  if (json.v !== 5) {
+  if (json.v !== 6) {
     throw new Error('Unsupported fast join link version');
   }
-  if (!json.label || !json.wksp || !json.psk) {
+  if (!json.label || !json.wksp) {
     throw new Error('Incomplete fast join link');
   }
   if (!json.inviteeIdentity) {
