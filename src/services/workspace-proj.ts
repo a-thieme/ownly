@@ -193,8 +193,7 @@ export class WorkspaceProj {
 
   /** Wait for known file contents, not proof of globally latest peer state. */
   public async waitForAvailableFiles(timeout: number): Promise<IProjectFile[]> {
-    const ready = (doc: Y.Doc) =>
-      doc.store.clients.size > 0 && !doc.store.pendingStructs && !doc.store.pendingDs;
+    const ready = (doc: Y.Doc) => doc.store.clients.size > 0;
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       if (ready(this.root)) {
@@ -377,9 +376,6 @@ export class WorkspaceProj {
     const doc = new Y.Doc();
     try {
       await this.provider.readInto(doc, meta.uuid);
-      if (doc.store.pendingStructs || doc.store.pendingDs) {
-        throw new Error(`File content incomplete: ${path}`);
-      }
 
       if (meta.is_blob) {
         // Get the latest blob version

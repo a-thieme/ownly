@@ -124,7 +124,7 @@ async function refreshWorkspace(wksp: Workspace, timeout: number): Promise<Refre
 }
 
 function ready(doc: Doc) {
-  return doc.store.clients.size > 0 && !doc.store.pendingStructs && !doc.store.pendingDs;
+  return doc.store.clients.size > 0;
 }
 
 /** One active session per process; closing does not unload the global Go runtime. */
