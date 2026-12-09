@@ -20,6 +20,7 @@ export default defineConfig({
         headless: 'src/node/headless.ts',
         'email-agent': 'src/node/email-agent.ts',
         'agenda-http': 'src/node/agenda-http.ts',
+        diagnostics: 'src/node/diagnostics.ts',
       },
       fileName: (_format, entryName) => `${entryName}.js`,
       formats: ['es'],
