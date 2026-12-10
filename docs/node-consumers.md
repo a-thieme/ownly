@@ -43,5 +43,11 @@ Use one process per complete persistent state directory. Stop its owner before
 moving state/identity; do not share live SQLite/keychain directories between
 processes or run a second copy of the same live device identity.
 
+Optionally, set `OWNLY_NDNCERT_DOMAIN` to enroll a testbed certificate through
+NDNCERT DNS-01 using the Cloudflare API when no valid testbed key exists. This
+also requires `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID`. Enrollment is
+skipped when a valid key is already seeded, and the Cloudflare client is loaded
+only when the domain variable is set.
+
 The standalone generic project-export CLI retains `--wksp`, `--proj`, positional
 workspace/project, state/keychain/join/timeout/refresh options. See `--help`.

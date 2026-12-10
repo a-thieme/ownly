@@ -169,6 +169,10 @@ export async function openHeadlessProject(options: HeadlessOptions): Promise<Hea
 
   try {
     const filesRoot = await bootHeadless(stateDir, seed);
+    if (env.OWNLY_NDNCERT_DOMAIN) {
+      const { ensureTestbedCertificate } = await import('./ndncert-cloudflare');
+      await ensureTestbedCertificate(ndn.api, env);
+    }
     // Upstream ownership checks require a regular identity even with fast join.
     const identities = await ndn.api.list_identity_keys();
     if (!identities.local.length) {
@@ -273,6 +277,8 @@ Also accepts the original positional <workspace> <project> arguments.
 --timeout <ms>         Setup/drain deadline per phase (default: 120000)
 --refresh              Best-effort outgoing SOS before drain (at most 5000 ms)
 --help                 Show help
+OWNLY_NDNCERT_DOMAIN enables Cloudflare DNS enrollment if no valid testbed key exists.
+Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID; valid seeded keys skip enrollment.
 Refresh reports acknowledged, unacknowledged or not-requested; no ack is required.
 Complete available data is required, not proof of globally latest peer state.
 No creation, publishing or invitation generation is performed.`;
