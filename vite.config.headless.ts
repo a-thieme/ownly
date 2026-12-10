@@ -13,9 +13,14 @@ export default defineConfig({
   },
   define: defines,
   build: {
+    outDir: 'dist/headless',
     lib: {
       name: 'headless',
-      entry: ['src/node/headless.ts', 'src/node/diagnostics.ts'],
+      entry: {
+        headless: 'src/node/headless.ts',
+        diagnostics: 'src/node/diagnostics.ts',
+      },
+      fileName: (_format, entryName) => `${entryName}.js`,
       formats: ['es'],
     },
     minify: false,
