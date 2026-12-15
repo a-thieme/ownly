@@ -451,7 +451,7 @@ Alice adds `/ndn/bob.example` in `InvitePeopleModal` and clicks **Invite**. Befo
 
 ```text
 Name: /<wksp>/32=boot/32=INVITE/ndn/bob.example/v=<ts>
-Cross-schema rule: NamePrefix=/<wksp>/ndn/bob.example/KEY/_/pre, KeyLocator=/ndn/bob.example/KEY
+Cross-schema rule: NamePrefix=/<wksp>/bob.example/KEY/_/pre, KeyLocator=/ndn/bob.example/KEY
 NotAfter: 50 years after issuance
 ```
 
@@ -548,13 +548,13 @@ Bob's keychain now has: testbed root, Bob's NDNCERT cert, Bob's identity cert, *
 2. `trust.Suggest(/<wksp>/32=KD)`, `/<wksp>/32=RD`, `/<wksp>/32=PD)` — network fetches (repo serves from mirror).
 3. Participant branch. `client.Store().Get(/<wksp>/32=boot/32=INVITE/ndn/bob.example, true)` returns nil (fast-join path doesn't store an invitation wire). `signPreCert` is called with `invitation=nil`, producing a precert with no `CrossSchema` field. The precert validates against the regular schema rule.
 4. `signPreCert(wkspName, bobEphemeralSigner, invitation)`:
-   - `userName := /<wksp>/ndn/bob.example`
-   - `userKeyName := /<wksp>/ndn/bob.example/KEY/<user-kid>`
+   - `userName := /<wksp>/bob.example`
+   - `userKeyName := /<wksp>/bob.example/KEY/<user-kid>`
    - `userSigner := KeygenEcc(userKeyName, P-256)`
    - `identityCertName := /.../8b3f9c2e1a0d4756/ephemeral/<v>` (the ephemeral cert)
    - `identityCtxSigner := WithKeyLocator(bobEphemeralSigner, identityCertName)`
    - `preCertWire := SignCert` with Signer=identityCtxSigner, IssuerId="pre", NotAfter=+14d, CrossSchema=nil (no cross-schema in fast-join path)
-   - Result: `/<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>`
+   - Result: `/<wksp>/bob.example/KEY/<user-kid>/pre/<pre-v>`
    - `keychain.InsertKey(userSigner); keychain.InsertCert(preCertWire.Join())`
 5. Bob publishes a BootJoin message containing the precert’s full name. Alice uses that name to fetch the precert.
 
@@ -568,7 +568,7 @@ Alice's [`ownerSub`](../ndn/app/boot_sync.go#L431-L465) fetches the precert name
   - `Signer = rootCtxSigner` (workspace anchor with KeyLocator = anchor cert)
   - `IssuerId = "anchor"`
   - `NotAfter = now + 180d`
-  - Result: `/<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>` — satisfies `#user_cert <= #wksp_anchor`.
+  - Result: `/<wksp>/bob.example/KEY/<user-kid>/anchor/<final-v>` — satisfies `#user_cert <= #wksp_anchor`.
 - Alice inserts the final cert locally, stores it, publishes it back to boot-sync SVS.
 
 ### 7.10 T ≈ +550 ms: Bob receives final cert
@@ -600,9 +600,9 @@ Bob's `findDskRoutine`:
 identity/   /ndn/bob.example/KEY/<bob-kid>/identity/<bob-id-v>             (existing, self-signed)
 identity/   /ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>           (PROMOTED anchor)
 ephemeral/  /ndn/bob.example/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (new, owner-signed)
-pre/        /<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>             (new, ephemeral-signed)
-anchor/     /<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>         (new, anchor-signed, 180d)
-key/        /<wksp>/ndn/bob.example/KEY/<user-kid>                          (new, workspace user key)
+pre/        /<wksp>/bob.example/KEY/<user-kid>/pre/<pre-v>             (new, ephemeral-signed)
+anchor/     /<wksp>/bob.example/KEY/<user-kid>/anchor/<final-v>         (new, anchor-signed, 180d)
+key/        /<wksp>/bob.example/KEY/<user-kid>                          (new, workspace user key)
 
 ```
 
@@ -611,8 +611,8 @@ key/        /<wksp>/ndn/bob.example/KEY/<user-kid>                          (new
 identity/   /ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>           (unchanged)
 identity/   /ndn/bob.example/KEY/<bob-kid>/identity/<bob-id-v>             (Bob's self-signed peer certificate)
 ephemeral/  /ndn/bob.example/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (stored by Alice at issuance)
-pre/        /<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>             (peer precert)
-anchor/     /<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>         (peer final cert, signed by Alice)
+pre/        /<wksp>/bob.example/KEY/<user-kid>/pre/<pre-v>             (peer precert)
+anchor/     /<wksp>/bob.example/KEY/<user-kid>/anchor/<final-v>         (peer final cert, signed by Alice)
 ```
 
 Bob appears in Alice's dashboard. Alice can remove him via the standard member-removal flow, which calls `deletePeerIdentityEntries(bob)` to clean up his peer index entry.

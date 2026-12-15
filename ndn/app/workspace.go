@@ -428,7 +428,7 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			return nil, fmt.Errorf("No valid signing key for invitation")
 		}
 		preCertNameRule := wkspName.
-			Append(invitee...).
+			Append(invitee[1]).
 			Append(enc.NewGenericComponent("KEY")).
 			Append(enc.NewGenericComponent("_")).
 			Append(enc.NewGenericComponent("pre"))
@@ -1070,7 +1070,7 @@ func (a *App) signPreCert(wkspName enc.Name, identitySigner ndn.Signer, invitati
 	if err != nil {
 		return nil, nil, err
 	}
-	userName := wkspName.Append(idName...)
+	userName := wkspName.Append(idName[1])
 	userKeyName := security.MakeKeyName(userName)
 	userSigner, err := sig.KeygenEcc(userKeyName, elliptic.P256())
 	if err != nil {

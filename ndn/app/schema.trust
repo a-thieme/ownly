@@ -86,10 +86,12 @@
 // (fast-join path: user has a starter #EPHEMERAL signed by the owner's
 // identity cert). The signer must satisfy one of the two rules below.
 #user_precert: #owner/wksp/#user/#PREKEY <= #userid_cert | #ephemeral_cert
+#user_precert: #owner/wksp/user10/#PREKEY <= #userid_cert | #ephemeral_cert
 
 // Final certificates
 #owner_cert: #owner/wksp/"32=owner"/#ANSI <= #wksp_anchor
 #user_cert: #owner/wksp/#user/#ANSI <= #wksp_anchor
+#user_cert: #owner/wksp/user10/#ANSI <= #wksp_anchor
 
 // Boot group
 #boot_data: #owner/wksp/"32=boot"/"32=owner"/_/_ <= #owner_cert
