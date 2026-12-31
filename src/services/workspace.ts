@@ -1,3 +1,4 @@
+import { WorkspaceSnapshots } from './workspace-snapshot';
 import { WorkspaceChat } from './workspace-chat';
 import { WorkspaceProj, WorkspaceProjManager } from './workspace-proj';
 import { WorkspaceInviteManager } from './workspace-invite';
@@ -62,6 +63,7 @@ export class Workspace {
     public readonly chat: WorkspaceChat,
     public readonly proj: WorkspaceProjManager,
     public readonly invite: WorkspaceInviteManager,
+    public readonly snapshots: WorkspaceSnapshots,
   ) {}
 
   private currentDeviceIdentity(): string {
@@ -76,6 +78,13 @@ export class Workspace {
       this.provider.getRecoveryStatus(),
       ...(this.proj.active ? [this.proj.active.getRecoveryStatus()] : []),
     ]);
+    if (this.snapshots.pending && globalThis._ndnd_conn_state?.connected) {
+      return {
+        title: 'Recovering workspace',
+        message: 'Waiting for an owner snapshot to finish loading. You can keep editing.',
+        warning: false,
+      };
+    }
     return describeRecovery({
       connected: globalThis._ndnd_conn_state?.connected ?? false,
       joined: this.invite.hasMlsGroup(),
@@ -140,6 +149,7 @@ export class Workspace {
     let chat: WorkspaceChat | null = null;
     let proj: WorkspaceProjManager | null = null;
     let invite: WorkspaceInviteManager | null = null;
+    let snapshots: WorkspaceSnapshots | null = null;
     try {
 
       api = await ndn.api.get_workspace(metadata.name, metadata.ignore ?? false);
@@ -165,9 +175,10 @@ export class Workspace {
       if (!metadata.psk) {
         throw new Error('Missing PSK, cannot start workspace');
       }
-      if (!metadata.dsk) {
-        await Workspace.findDskRoutine(metadata, api);
-      }
+      // Keep the same root routes through DSK exchange and MLS admission.
+      // Stopping a temporary instance can withdraw the new instance's routes.
+      provider = await SvsProvider.createPaused(api, 'root');
+      if (!metadata.dsk) await Workspace.findDskRoutine(metadata, api, provider.svs);
       await api.set_encrypt_keys(utils.fromHex(metadata.psk), utils.fromHex(metadata.dsk!));
 
       if (metadata.mlsKeys?.length) {
@@ -176,32 +187,21 @@ export class Workspace {
         }
       }
 
-      // Build the root provider without starting network delivery. MLS state
-      // and callbacks must be ready before Welcome or Commit refs can arrive.
-      provider = await SvsProvider.createPaused(api, 'root');
-
       // Create general modules
       chat = await WorkspaceChat.create(api, provider);
-      proj = await WorkspaceProjManager.create(api, provider);
       invite = await WorkspaceInviteManager.create(api, metadata, provider);
       const inviteManager = invite;
 
-      const workspace = new Workspace(metadata, api, provider, chat, proj, inviteManager);
+      proj = await WorkspaceProjManager.create(api, provider, inviteManager.objects);
+      snapshots = new WorkspaceSnapshots(provider, proj, () => inviteManager.isMasterDevice());
+      await snapshots.start(!!metadata.owner);
+      const workspace = new Workspace(metadata, api, provider, chat, proj, inviteManager, snapshots);
       inviteManager.setOnOwnerSessionAdvanced(async () => {
-        await workspace.republishEncryptedState();
+        if (inviteManager.isMasterDevice()) workspace.snapshots.schedule();
+        else await workspace.republishEncryptedState();
       });
       workspace.registerRefreshHandlers();
-      await api.set_on_refresh_req(workspace.currentDeviceIdentity(), async () => {
-        await workspace.republishEncryptedState();
-      });
-      if (metadata.owner) {
-        await api.set_on_mls_rst_req(workspace.currentDeviceIdentity(), async () => {
-          if (!inviteManager.isMasterDevice()) {
-            throw new Error('Only the master owner device can reset MLS state');
-          }
-          await inviteManager.resetGroupMlsState();
-        });
-      }
+      await workspace.registerRefreshResponder();
 
       // All consumers are now ready, so incoming root SVS updates can be
       // processed immediately instead of being buffered during startup.
@@ -242,6 +242,7 @@ export class Workspace {
       // Startup can fail after SVS has attached its route. Tear down every
       // completed layer before allowing setup() to retry the same workspace.
       const cleanupErrors: unknown[] = [];
+      try { await snapshots?.stop(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await provider?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await invite?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await proj?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
@@ -270,6 +271,7 @@ export class Workspace {
       this.ownerRecoveryRetryTimer = null;
     }
 
+    await this.snapshots.stop();
     await this.provider?.destroy();
     await this.proj.destroy();
     await this.chat.destroy();
@@ -539,30 +541,18 @@ export class Workspace {
     return await this.api.send_refresh_req(this.refreshReqName(responder, requestId));
   }
 
-  private mlsResetReqName(responder: string, requestId: string): string {
-    return `${utils.normalizePath(this.api.group)}/root/32=MLS_RST_REQ${utils.normalizePath(responder)}/${requestId}${utils.normalizePath(this.currentDeviceIdentity())}`;
+  private async registerRefreshResponder(): Promise<void> {
+    await this.api.set_on_refresh_req(this.currentDeviceIdentity(), async () => {
+      await this.republishEncryptedState();
+    });
   }
 
-  public async requestMlsReset(): Promise<void> {
-    if (this.metadata.owner && this.invite.isMasterDevice()) {
-      await this.invite.resetGroupMlsState();
-      return;
-    }
-
-    const masterOwnerDevice = this.invite.getMasterOwnerDevice();
-    if (!masterOwnerDevice) {
-      throw new Error('No master owner device is registered');
-    }
-    if (!masterOwnerDevice.ownerId) {
-      throw new Error('Master owner device is missing owner identity metadata');
-    }
-
-    const responder = encodeMlsIdentity(masterOwnerDevice.ownerId, masterOwnerDevice.deviceId);
-    const status = await this.api.send_mls_rst_req(
-      this.mlsResetReqName(responder, crypto.randomUUID()),
-    );
-    if (status !== 'ok') {
-      throw new Error('Master owner device rejected the MLS reset request');
+  public async rejoinMls(): Promise<void> {
+    try {
+      await this.invite.rejoinMls();
+    } finally {
+      // Recovery changes the SOS identity before publishing the KeyPackage.
+      await this.registerRefreshResponder();
     }
   }
 
@@ -614,6 +604,11 @@ export class Workspace {
    * members can recover the current encrypted state under the new session.
    */
   public async republishEncryptedState(): Promise<void> {
+    if (this.invite.isMasterDevice()) {
+      await this.snapshots.publish();
+      return;
+    }
+    // Preserve peer-assisted SOS and recovery when the master is offline.
     await this.provider.republishEncryptedState();
     await this.proj.republishEncryptedState();
   }
@@ -786,21 +781,11 @@ export class Workspace {
   }
 
   /**
-   * Routine to get the DSK key if it is not already present.
-   *
-   * @param metadata Metadata of the workspace
-   * @param api Workspace API
-   *
-   * @throws Error if DSK key cannot be obtained
+   * Start root sync for the DSK exchange without subscribing yet. The provider
+   * subscribes after MLS setup and fetches any publications discovered meanwhile.
    */
-  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI) {
-    // Start the root SVS group without subscribing
-    // This will allow us to publish the DSK key request
-    let rootSvs: SvsAloApi | null = null;
-
+  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI, rootSvs: SvsAloApi) {
     try {
-      const { svs } = await SvsProvider.createComponents(api, 'root');
-      rootSvs = svs;
       await rootSvs.start();
 
       if (!metadata.dskExch) {
@@ -823,8 +808,6 @@ export class Workspace {
       await rootSvs.pub_dsk_ack(dskExch);
     } catch (e) {
       throw new Error(`No DSK, try again later when others are online: ${e}`);
-    } finally {
-      await rootSvs?.stop();
     }
   }
 

@@ -88,8 +88,14 @@ impl Client {
             .transpose()
             .map_err(err)?;
 
-        let staged = StagedWelcome::new_from_welcome(self.provider.as_ref(), &join_cfg, welcome, tree)
+        let mut builder = StagedWelcome::build_from_welcome(self.provider.as_ref(), &join_cfg, welcome)
             .map_err(err)?;
+        if let Some(tree) = tree {
+            builder = builder.with_ratchet_tree(tree);
+        }
+        // Existing members can outlive their KeyPackages. Only relax the Welcome
+        // tree check. New admissions still validate the incoming KeyPackage.
+        let staged = builder.skip_lifetime_validation().build().map_err(err)?;
         Ok(Group { group: staged.into_group(self.provider.as_ref()).map_err(err)?, provider: self.provider.clone(), signer: self.signer.clone() })
     }
 
@@ -160,7 +166,7 @@ impl Group {
     fn provider(&self) -> &Provider { self.provider.as_ref() }
 
     #[wasm_bindgen]
-    pub fn apply_commit(&mut self, commit_bytes: &[u8]) -> Result<(), JsValue> {
+    pub fn apply_commit(&mut self, commit_bytes: &[u8]) -> Result<bool, JsValue> {
         let mut input = commit_bytes;
         let msg_in = MlsMessageIn::tls_deserialize(&mut input).map_err(err)?;
 
@@ -173,10 +179,11 @@ impl Group {
         // For peer-applied commits, process_message yields a staged commit that must be merged.
         match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                let self_removed = staged_commit.self_removed();
                 self.group
                     .merge_staged_commit(self.provider.as_ref(), *staged_commit)
                     .map_err(err)?;
-                Ok(())
+                Ok(self_removed)
             }
             other => Err(JsValue::from_str(&format!(
                 "Expected commit message, got {other:?}"
@@ -205,14 +212,45 @@ impl Group {
     }
 
     #[wasm_bindgen]
-    pub fn add_members(&mut self, key_packages: Box<[JsValue]>) -> Result<JsValue, JsValue> {
-    let kp_vec: Vec<KeyPackage> = key_packages.iter()
-        .map(|v| -> Result<_, JsValue> {
-            let bytes = v.clone().dyn_into::<js_sys::Uint8Array>()?.to_vec();
-            parse_key_package(self.provider(), &bytes)
-        })
-        .collect::<Result<_, _>>()?;
-        let (commit, welcome, _group_info_opt) = self.group.add_members(self.provider.as_ref(), self.signer.as_ref(), &kp_vec).map_err(err)?;
+    pub fn add_members(
+        &mut self,
+        key_packages: Box<[JsValue]>,
+        replace: Option<Box<[u32]>>,
+    ) -> Result<JsValue, JsValue> {
+        let kp_vec: Vec<KeyPackage> = key_packages.iter()
+            .map(|v| -> Result<_, JsValue> {
+                let bytes = v.clone().dyn_into::<js_sys::Uint8Array>()?.to_vec();
+                parse_key_package(self.provider(), &bytes)
+            })
+            .collect::<Result<_, _>>()?;
+        // A replay of an admitted device needs no new commit. An identity
+        // alone is insufficient, since a fresh signer can reuse its name.
+        if let [kp] = kp_vec.as_slice() {
+            let leaf = kp.leaf_node();
+            if self.group.members().any(|m| {
+                &m.credential == leaf.credential() && m.signature_key == leaf.signature_key().as_slice()
+            }) {
+                return Ok(JsValue::UNDEFINED);
+            }
+        }
+        let provider = self.provider.as_ref();
+        let signer = self.signer.as_ref();
+        let (commit, welcome) = if let Some(leaves) = replace.filter(|v| !v.is_empty()) {
+            // Retire the old device in the same epoch that admits its replacement.
+            let bundle = self.group.commit_builder()
+                .propose_removals(leaves.iter().copied().map(LeafNodeIndex::new))
+                .propose_adds(kp_vec)
+                .force_self_update(true)
+                .load_psks(provider.storage()).map_err(err)?
+                .build(provider.rand(), provider.crypto(), signer, |_| true).map_err(err)?
+                .stage_commit(provider).map_err(err)?;
+            let welcome = bundle.to_welcome_msg()
+                .ok_or_else(|| JsValue::from_str("Missing replacement Welcome"))?;
+            (bundle.into_contents().0, welcome)
+        } else {
+            let (commit, welcome, _) = self.group.add_members(provider, signer, &kp_vec).map_err(err)?;
+            (commit, welcome)
+        };
         let out = js_sys::Object::new();
         let commit_bytes = commit.tls_serialize_detached().map_err(err)?;
         let welcome_bytes = welcome.tls_serialize_detached().map_err(err)?;
@@ -325,6 +363,7 @@ fn generate_key_package(
     credential_with_key: CredentialWithKey,
 ) -> Result<KeyPackage, JsValue> {
     let bundle = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::new(5 * 365 * 24 * 60 * 60))
         .build(ciphersuite, provider, signer, credential_with_key)
         .map_err(err)?;
     Ok(bundle.key_package().clone())

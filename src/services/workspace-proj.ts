@@ -8,12 +8,9 @@ import * as utils from '@/utils';
 import { nanoid } from 'nanoid';
 
 import type { WorkspaceAPI } from './ndn';
+import type { WorkspaceObjects } from './workspace-objects';
 import type { IBlobVersion, IProject, IProjectFile } from './types';
-import {
-  excalidrawToFile,
-  type ExcalidrawElementYMap,
-  type ExcalidrawFilesYMap,
-} from './excalidraw-types';
+import type { ExcalidrawElementYMap, ExcalidrawFilesYMap } from './excalidraw-types';
 import type { ImportedDataState } from '@excalidraw/excalidraw/data/types';
 
 /**
@@ -24,11 +21,17 @@ import type { ImportedDataState } from '@excalidraw/excalidraw/data/types';
 export class WorkspaceProjManager {
   private readonly list: Y.Map<IProject>;
   private readonly instances: Map<string, WorkspaceProj> = new Map();
+  private readonly opening = new Map<string, Promise<WorkspaceProj>>();
+  private onOpen?: (uuid: string, provider: SvsProvider) => Promise<void>;
+  private followingAll = false;
+  private retry?: ReturnType<typeof setTimeout>;
   public active: WorkspaceProj | null = null;
 
   private constructor(
     private readonly wksp: WorkspaceAPI,
     private readonly root: Y.Doc,
+    public readonly objects: WorkspaceObjects,
+    private readonly provider: SvsProvider,
   ) {
     this.list = this.root.getMap<IProject>('list');
 
@@ -46,13 +49,46 @@ export class WorkspaceProjManager {
   public static async create(
     wksp: WorkspaceAPI,
     provider: SvsProvider,
+    objects: WorkspaceObjects,
   ): Promise<WorkspaceProjManager> {
     const doc = await provider.getDoc('proj');
-    return new WorkspaceProjManager(wksp, doc);
+    return new WorkspaceProjManager(wksp, doc, objects, provider);
+  }
+
+  public watchProviders(owner: boolean, onOpen: (uuid: string, provider: SvsProvider) => Promise<void>) {
+    this.onOpen = onOpen;
+    if (owner) {
+      this.followingAll = true;
+      this.list.observe(this.joinProjects);
+      this.joinProjects();
+    }
+  }
+
+  private joinProjects = () => {
+    for (const { uuid } of this.getProjects()) {
+      if (this.instances.has(uuid) || this.opening.has(uuid)) continue;
+      void this.getById(uuid).catch((err) => {
+        console.warn('Owner could not join project', uuid, err);
+        if (this.onOpen && !this.retry) {
+          this.retry = setTimeout(() => {
+            this.retry = undefined;
+            this.joinProjects();
+          }, 30000);
+        }
+      });
+    }
+  };
+
+  public stopWatching() {
+    if (this.followingAll) this.list.unobserve(this.joinProjects);
+    this.followingAll = false;
+    this.onOpen = undefined;
+    clearTimeout(this.retry);
   }
 
   /** Destroy the project manager instance */
   public async destroy() {
+    await Promise.allSettled(this.opening.values());
     await Promise.all(Array.from(this.instances.values()).map((proj) => proj.destroy()));
     this.instances.clear();
     this.root.destroy();
@@ -70,43 +106,47 @@ export class WorkspaceProjManager {
     if (this.list.has(name)) throw new Error('Project already exists');
     const uuid = nanoid();
     this.list.set(uuid, { uuid, name });
+    await this.provider.flushDoc('proj');
   }
 
   /** Get a project instance */
   public async get(name: string): Promise<WorkspaceProj> {
     const pmeta = this.getProjects().find((p) => p.name === name);
-    const puuid = pmeta?.uuid;
-    if (!puuid) throw new Error('Project not found');
-
-    let proj = this.instances.get(puuid);
-    if (proj) return proj;
-
-    // Create project instance
-    proj = await WorkspaceProj.create(puuid, pmeta.name, this.wksp, this);
-    this.instances.set(puuid, proj);
-    return proj;
+    if (!pmeta) throw new Error('Project not found');
+    return this.getById(pmeta.uuid);
   }
 
-  /**
-   * Republish the encrypted Yjs state for every project provider.
-   * Existing project instances are reused; unopened projects are loaded
-   * temporarily for the republish and then torn down again.
-   */
-  public async republishEncryptedState(): Promise<void> {
-    for (const meta of this.getProjects()) {
-      const existing = this.instances.get(meta.uuid);
-      if (existing) {
-        await existing.republishEncryptedState();
-        continue;
-      }
-
-      const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
-      try {
-        await temp.republishEncryptedState();
-      } finally {
-        await temp.destroy();
-      }
+  public async getById(puuid: string): Promise<WorkspaceProj> {
+    const pmeta = this.list.get(puuid);
+    if (!/^[A-Za-z0-9_-]{21}$/.test(puuid) || pmeta?.uuid !== puuid) {
+      throw new Error('Project not found');
     }
+
+    const existing = this.instances.get(puuid) ?? this.opening.get(puuid);
+    if (existing) return existing;
+
+    const opening = WorkspaceProj.create(puuid, pmeta.name, this.wksp, this).then(async (project) => {
+      try {
+        await this.onOpen?.(puuid, project.provider);
+        return project;
+      } catch (err) {
+        await project.destroy();
+        throw err;
+      }
+    });
+    this.opening.set(puuid, opening);
+    try {
+      const proj = await opening;
+      this.instances.set(puuid, proj);
+      return proj;
+    } finally {
+      this.opening.delete(puuid);
+    }
+  }
+
+  /** Peer-assisted SOS is limited to the groups this device follows. */
+  public async republishEncryptedState(): Promise<void> {
+    for (const project of this.instances.values()) await project.republishEncryptedState();
   }
 
   public getDiagnostics() {
@@ -120,17 +160,23 @@ export class WorkspaceProjManager {
  */
 export class WorkspaceProj {
   private readonly fileMap: Y.Map<IProjectFile>;
+  private readonly filesByPath = new Map<string, IProjectFile>();
+  private blobCommit = Promise.resolve();
 
   private constructor(
     public readonly uuid: string,
     public readonly name: string,
     private readonly root: Y.Doc,
-    private readonly provider: SvsProvider,
+    public readonly provider: SvsProvider,
     private readonly manager: WorkspaceProjManager,
   ) {
     // Set up file list
     this.fileMap = root.getMap('file_list');
-    this.fileMap.observe(() => this.onListChange());
+    this.indexFiles();
+    this.fileMap.observe(() => {
+      this.indexFiles();
+      this.onListChange();
+    });
   }
 
   /**
@@ -151,10 +197,13 @@ export class WorkspaceProj {
     const provider = await SvsProvider.create(wksp, uuid);
 
     // Create root document
-    const root = await provider.getDoc('root');
-
-    // Create project object
-    return new WorkspaceProj(uuid, name, root, provider, manager);
+    try {
+      const root = await provider.getDoc('root');
+      return new WorkspaceProj(uuid, name, root, provider, manager);
+    } catch (err) {
+      await provider.destroy();
+      throw err;
+    }
   }
 
   /** Destroy the project instance */
@@ -200,9 +249,56 @@ export class WorkspaceProj {
     return `${this.manager.group}/${basepdir}`;
   }
 
+  // Each new file has its own Yjs key, so offline creates cannot overwrite
+  // each other. Legacy path keys keep their names. Peers resolve the rest by
+  // UUID, independent of delivery order, without publishing extra edits.
+  private indexFiles() {
+    const files = this.filesByPath;
+    files.clear();
+    const conflicts: IProjectFile[] = [];
+    for (const [key, file] of this.fileMap) {
+      const current = files.get(file.path);
+      if (!current) {
+        files.set(file.path, file);
+      } else if (key === file.path || (!this.fileMap.has(file.path) && file.uuid < current.uuid)) {
+        conflicts.push(current);
+        files.set(file.path, file);
+      } else {
+        conflicts.push(file);
+      }
+    }
+
+    // Reserve real names before assigning conflict names. Keep the extension
+    // so the editor still recognizes the document type.
+    conflicts.sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
+    for (const file of conflicts) {
+      const dot = file.path.lastIndexOf('.');
+      const end = dot > file.path.lastIndexOf('/') + 1 ? dot : file.path.length;
+      const base = file.path.slice(0, end);
+      const ext = file.path.slice(end);
+      let n = 1;
+      let path: string;
+      do {
+        path = `${base} (conflict ${n++})${ext}`;
+      } while (files.has(path) || files.has(path + '/'));
+      files.set(path, { ...file, path });
+    }
+  }
+
+  /** Removing one file must not silently rename the others in its conflict set. */
+  private preserveConflictNames(path: string) {
+    const target = this.filesByPath.get(path);
+    if (!target || path.endsWith('/')) return;
+    const original = this.fileMap.get(target.uuid)?.path ?? path;
+    for (const file of this.filesByPath.values()) {
+      if (file.path !== path && file.path !== original && this.fileMap.get(file.uuid)?.path === original)
+        this.fileMap.set(file.uuid, file);
+    }
+  }
+
   /** Get the list of files */
   public getFileList(): IProjectFile[] {
-    return Array.from(this.fileMap.values());
+    return Array.from(this.filesByPath.values());
   }
 
   /** Callback when the list of files changes */
@@ -214,7 +310,7 @@ export class WorkspaceProj {
   /** Check if a file or folder exists */
   public getFileMeta(path: string): IProjectFile | undefined {
     path = utils.normalizePath(path);
-    return this.fileMap.get(path);
+    return this.filesByPath.get(path);
   }
 
   /** Create a new file or folder in the project */
@@ -232,7 +328,7 @@ export class WorkspaceProj {
     path = utils.normalizePath(path);
     const uuid = nanoid();
     const file: IProjectFile = { uuid, path, is_blob };
-    this.fileMap.set(path, file);
+    this.fileMap.set(path.endsWith('/') ? path : uuid, file);
     return file;
   }
 
@@ -243,11 +339,12 @@ export class WorkspaceProj {
 
     let deletedCount = 0;
     this.root.transact(() => {
-      this.fileMap.forEach((_, fpath) => {
+      this.preserveConflictNames(path);
+      this.filesByPath.forEach((file, fpath) => {
         const matchFolder = isFolder && fpath.startsWith(path);
         const matchFile = fpath === path;
         if (matchFolder || matchFile) {
-          this.fileMap.delete(fpath);
+          this.fileMap.delete(this.fileMap.has(file.uuid) ? file.uuid : fpath);
           deletedCount++;
         }
       });
@@ -292,7 +389,7 @@ export class WorkspaceProj {
     }
 
     // Check if the new path already exists
-    if (this.fileMap.has(newPath)) {
+    if (this.filesByPath.has(newPath)) {
       throw new Error(`File already exists: ${newPath}`);
     }
 
@@ -309,14 +406,11 @@ export class WorkspaceProj {
 
     // Move all matching files in a single transaction
     this.root.transact(() => {
+      this.preserveConflictNames(oldPath);
       for (const meta of oldMetas) {
-        const fOldPath = meta.path;
-        const fNewPath = fOldPath.replace(oldPath, newPath); // only first occurrence
-
-        const newMeta = structuredClone(meta);
-        newMeta.path = fNewPath;
-        this.fileMap.delete(fOldPath);
-        this.fileMap.set(fNewPath, newMeta);
+        const path = newPath + meta.path.slice(oldPath.length);
+        if (!this.fileMap.has(meta.uuid)) this.fileMap.delete(meta.path);
+        this.fileMap.set(path.endsWith('/') ? path : meta.uuid, { ...meta, path });
       }
     });
   }
@@ -339,7 +433,7 @@ export class WorkspaceProj {
     }
 
     // Get the file metadata
-    const meta = this.fileMap.get(path);
+    const meta = this.filesByPath.get(path);
     if (!meta?.uuid) throw new Error(`File not found: ${path}`);
 
     // Always return a Uint8Array
@@ -358,8 +452,7 @@ export class WorkspaceProj {
 
         // Get the blob content from local or network
         // TODO: this makes it very important to show progress
-        const res = await this.provider.consumeBlob(latest.name);
-        return res.data;
+        return await this.manager.objects.read(this.provider, this.uuid, meta.uuid, latest);
       } else if (utils.isExtensionType(path, 'code')) {
         // Get the text content as UTF-8
         return toUtf8(doc.getText('text').toString());
@@ -367,6 +460,7 @@ export class WorkspaceProj {
         // https://github.com/UCLA-IRL/ownly/issues/28
         return Y.encodeStateAsUpdateV2(doc);
       } else if (utils.isExtensionType(path, 'excalidraw')) {
+        const { excalidrawToFile } = await import('./excalidraw-types');
         const elements: ExcalidrawElementYMap = doc.getMap('elements');
         const files: ExcalidrawFilesYMap = doc.getMap('files');
         return toUtf8(
@@ -407,41 +501,52 @@ export class WorkspaceProj {
     const isBlob = !isText && !isMilkdown && !isExcalidraw;
 
     // Get the existing file if present
-    let meta = this.fileMap.get(path);
+    let meta = this.filesByPath.get(path);
     if (meta && meta.is_blob !== isBlob) {
       throw new Error('Cannot replace text with blob or vice versa');
     }
 
-    // Create a new file if it does not exist
-    if (!meta) {
-      meta = await this.newFile(path, isBlob);
-    }
-
-    // Import binary content
     if (isBlob) {
-      // Read the full buffer for now. We can use a stream directly in the
-      // future if we want to support big files for some reason.
-      const buffer = await new Response(content).arrayBuffer();
-      const name = await this.provider.publishBlob(meta.uuid, new Uint8Array(buffer));
-
-      // Update the file version history
-      const doc = await this.getFile(path);
-      try {
-        const version: IBlobVersion = {
-          name: name,
-          time: Date.now(),
-          size: buffer.byteLength,
-        };
-        const history = doc.getArray<IBlobVersion>('blobs');
-        history.unshift([version]);
-      } finally {
-        await this.provider.flushDoc(meta.uuid);
-        // TODO: see comment on isText block below
-        doc.destroy();
+      // Stage bytes before announcing a new directory entry. Never attach the
+      // finished upload to a different file recreated at the same path.
+      if (!meta && (!utils.isPathValid(path) || this.getFileMeta(path + '/'))) {
+        throw new Error('Invalid or conflicting file path');
       }
-
-      return;
+      const uuid = meta?.uuid ?? nanoid();
+      const bytes = new Uint8Array(await new Response(content).arrayBuffer());
+      const checkTarget = () => {
+        if (this.filesByPath.get(path)?.uuid !== meta?.uuid || (!meta && this.getFileMeta(path + '/')))
+          throw new Error('Upload target changed');
+      };
+      // Upload in parallel. Serialize the Yjs updates so each new revision
+      // sees the previous commit, without closing a document used by a preview.
+      for (;;) {
+        const version = await this.manager.objects.write(this.provider, this.uuid, uuid, bytes);
+        const commit = this.blobCommit.then(async () => {
+          const doc = await this.provider.copyDoc(uuid);
+          checkTarget();
+          if (this.manager.objects.currentSession !== version.key.session) return false;
+          const before = Y.encodeStateVector(doc);
+          doc.getArray<IBlobVersion>('blobs').unshift([version]);
+          const update = Y.encodeStateAsUpdateV2(doc, before);
+          await this.provider.svs.pub_yjs_delta(uuid, update);
+          await this.provider.mergeSnapshot(new Map([[uuid, update]]));
+          checkTarget();
+          if (!meta) {
+            if (this.manager.objects.currentSession !== version.key.session) return false;
+            meta = { uuid, path, is_blob: true };
+            this.fileMap.set(uuid, meta);
+            await this.provider.flushDoc('root');
+          }
+          // A rotation during publication may have captured the previous revision.
+          return this.manager.objects.currentSession === version.key.session;
+        });
+        this.blobCommit = commit.then(() => {}, () => {});
+        if (await commit) return;
+      }
     }
+
+    if (!meta) meta = await this.newFile(path, false);
 
     // Import text content
     if (isText || isMilkdown) {
@@ -522,7 +627,7 @@ export class WorkspaceProj {
    * @param path File path.
    */
   public async getAwareness(path: string): Promise<awareProto.Awareness> {
-    const uuid = this.fileMap.get(path)?.uuid;
+    const uuid = this.filesByPath.get(path)?.uuid;
     if (!uuid) throw new Error(`File not found: ${path}`);
 
     return await this.provider.getAwareness(uuid);
@@ -551,7 +656,7 @@ export class WorkspaceProj {
 
     // Map path => [uuid, utime]
     const updateList = new Map<string, [string, number]>();
-    for (const entry of this.fileMap.values()) {
+    for (const entry of this.filesByPath.values()) {
       if (!entry.path.startsWith(prefix)) continue;
       updateList.set(entry.path, [entry.uuid, -2]);
     }
@@ -625,7 +730,7 @@ export class WorkspaceProj {
 
     // Get metadata for the file
     path = utils.normalizePath(path);
-    const meta = this.fileMap.get(path);
+    const meta = this.filesByPath.get(path);
     if (!meta) throw new Error(`File not found: ${path}`);
 
     // Get the file in the FS
@@ -658,6 +763,7 @@ export class WorkspaceProj {
   private repair() {
     this.root.transact(() => {
       this.fileMap.forEach((meta, path) => {
+        if (path === meta.uuid) return;
         if (!utils.isPathValid(path)) {
           this.fileMap.delete(path);
           console.warn(`Invalid path removed: ${path}`);

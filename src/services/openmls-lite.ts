@@ -1,3 +1,5 @@
+import { offerMlsReload } from '../utils/module-load';
+
 type WasmModule = {
     default: () => Promise<unknown>;
     Client: new (workspaceCert: Uint8Array, identity: string) => WasmClient;
@@ -15,10 +17,10 @@ type WasmClient = {
 };
 
 type WasmGroup = {
-    add_members(keyPackageBytes: Uint8Array[]): unknown;
+    add_members(keyPackageBytes: Uint8Array[], replace?: Uint32Array): unknown;
     remove_member(leaves: Uint32Array): unknown;
     merge_pending_commit(): void;
-    apply_commit(commitBytes: Uint8Array): void;
+    apply_commit(commitBytes: Uint8Array): boolean;
     my_index(): number;
     member_indexes_by_identity(identityValue: Uint8Array): Uint32Array;
     member_indexes_by_identity_prefix(identityPrefix: Uint8Array): Uint32Array;
@@ -42,11 +44,15 @@ let wasmModulePromise: Promise<WasmModule> | null = null;
 
 async function loadWasmModule(): Promise<WasmModule> {
     if (!wasmModulePromise) {
-        wasmModulePromise = ( async () => {
+        wasmModulePromise = (async () => {
             const module = (await import('@/wasm/openmls_lite.js')) as unknown as WasmModule;
             await module.default();
             return module;
-        })();
+        })().catch((error) => {
+            wasmModulePromise = null;
+            offerMlsReload(error);
+            throw error;
+        });
     }
     return wasmModulePromise;
 };
@@ -119,12 +125,15 @@ export class OpenMlsLiteGroup {
         this.inner.merge_pending_commit();
     }
 
-    applyCommit(commit: Uint8Array): void {
-        this.inner.apply_commit(commit);
+    /** Returns true if the verified commit removed this device. */
+    applyCommit(commit: Uint8Array): boolean {
+        return this.inner.apply_commit(commit);
     }
 
-    addMembers(keyPackages: Uint8Array[]): AddMembersResult {
-        const out = this.inner.add_members(keyPackages);
+    /** A single already-admitted credential and signing key produce no commit. */
+    addMembers(keyPackages: Uint8Array[], replace?: number[]): AddMembersResult | undefined {
+        const out = this.inner.add_members(keyPackages, replace && new Uint32Array(replace));
+        if (out === undefined) return;
         return {
             commit: getU8Field(out, "commit"),
             welcome: getU8Field(out, "welcome"),

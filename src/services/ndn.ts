@@ -1,11 +1,15 @@
 /// <reference types="golang-wasm-exec" />
 
 import * as Y from 'yjs';
+import { reactive } from 'vue';
 
 import { StoreDexie, type StoreJS } from '@/services/database/store_js';
 import { KeyChainDexie, type KeyChainJS } from '@/services/database/keychain_js';
 import { GlobalBus } from '@/services/event-bus';
 import type { FastJoinInvitation } from '@/services/fast-join';
+
+type AccessRequest = [workspace: string, requester: string, handled: boolean];
+export const accessRequests = reactive<AccessRequest[]>([]);
 
 /* eslint-disable no-var */
 declare global {
@@ -15,8 +19,7 @@ declare global {
   var _ndnd_conn_change_js: (connected: boolean, router: string) => void;
   var _ndnd_conn_state: { connected: boolean; router: string };
 
-  // [0]: wksp name, [1]: requester name, [2]: should be suppressed (because the request has already been dealt with)
-  var _access_requests: [string,string,boolean][];
+  var _access_requests: AccessRequest[];
 
   var set_ndn: undefined | ((ndn: NDNAPI) => void);
   var ndn_api: NDNAPI;
@@ -130,17 +133,13 @@ export interface WorkspaceAPI {
   stop(): Promise<void>;
 
   /** Produce an NDN object under a given name */
-  produce(name: string, data: Uint8Array): Promise<void>;
+  produce(name: string, data: Uint8Array, reuse?: boolean): Promise<void>;
   /** Consume an NDN object with a name */
-  consume(name: string): Promise<{ data: Uint8Array; name: string }>;
+  consume(name: string, source?: string, mode?: 'signed' | 'header'): Promise<{ data: Uint8Array; name: string; signer?: string }>;
   /** Register a refresh request handler for SOS */
   set_on_refresh_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
   /** Send a directed SOS refresh request Interest */
   send_refresh_req(name: string): Promise<'ok' | 'fail'>;
-  /** Register an MLS reset request handler for the owner/master device */
-  set_on_mls_rst_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
-  /** Send a directed MLS reset request Interest */
-  send_mls_rst_req(name: string): Promise<'ok' | 'fail'>;
 
   /** SVS ALO instance */
   svs_alo(
@@ -165,8 +164,8 @@ export interface WorkspaceAPI {
 }
 
 export type MlsRefPub = {
-  /** Complete durable handling; deferred references remain recoverable until called. */
-  ack?: () => Promise<void>;
+  /** Record durable handling in Ownly; deferred references remain recoverable until called. */
+  markProcessed?: () => Promise<void>;
   invitee: string;
   blob_name: string;
   session_id: string;
@@ -190,12 +189,15 @@ export type HistoryFetchDiagnostics = {
 
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
-  /** Acknowledge a received publication after durable application handling. */
-  ack_publication?(pub: SvsAloPubInfo): Promise<void>;
+  /** Record a processed publication in Ownly’s consumed checkpoint. */
+  mark_processed?(pub: SvsAloPubInfo): Promise<void>;
   /** Sync prefix of the instance */
   sync_prefix: string;
   /** Data prefix of the instance */
   data_prefix: string;
+  /** Project files use the writer’s SVS prefix instead of per-version routes. */
+  file_forwarding_hint?: boolean;
+  epoch_keys?: boolean;
   /** Whether stop() is safe before start() has completed */
   safe_stop_unstarted?: boolean;
 
@@ -216,6 +218,8 @@ export interface SvsAloApi {
 
   /** Publish chat message to SVS ALO */
   pub_yjs_delta(uuid: string, binary: Uint8Array): Promise<void>;
+  /** Encrypted snapshot or late file-key reference */
+  pub_object_ref(binary: Uint8Array): Promise<string>;
   /** Publish refresh ping command */
   pub_refresh_ping(request_id: string, requester: string, sentAt: string): Promise<string>;
   /** Publish refresh pong command */
@@ -239,6 +243,7 @@ export interface SvsAloApi {
   /** Set SVS ALO subscription callbacks */
   subscribe(params: {
     on_yjs_delta: SvsAloSub<{ uuid: string; binary: Uint8Array }>;
+    on_object_ref: SvsAloSub<Uint8Array>;
     on_mls_kp_ref?: SvsAloSub<MlsRefPub>;
     on_mls_welcome_ref?: SvsAloSub<MlsRefPub>;
     on_mls_commit_ref?: SvsAloSub<MlsRefPub>;
@@ -319,7 +324,8 @@ class NDNService {
     globalThis._yjs_merge_updates = Y.mergeUpdatesV2;
     globalThis._ndnd_conn_change_js = _ndnd_conn_change_js;
     globalThis._ndnd_conn_state = { connected: false, router: String() };
-    globalThis._access_requests = new Array<[string,string,boolean]>();
+    // Go pushes requests through this global, so it must point to the reactive array.
+    globalThis._access_requests = accessRequests;
 
     // Run the keychain auto-purge BEFORE handing the shim to upstream
     // keychain.NewKeyChainJS. That constructor immediately calls list()

@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	math_rand "math/rand/v2"
+	"regexp"
 	"sync"
 	"syscall/js"
 	"time"
@@ -45,6 +47,9 @@ var repoName, _ = enc.NameFromStr("/ndn/edu/ucla/ndnd/repo")
 
 // TODO: this is testbed configuration
 var multicastPrefix, _ = enc.NameFromStr("/ndn/multicast")
+
+// Advertise file hint support to the TypeScript client.
+const fileForwardingHint = true
 
 //go:embed schema.tlv
 var SchemaBytes []byte
@@ -391,7 +396,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 	// After bootstrapping
 	// Watch for directed request interests used by SOS and MLS reset.
 	var refreshReqPrefix enc.Name
-	var mlsRstReqPrefix enc.Name
 	exportWorkspaceCert := func() ([]byte, error) {
 		signer := a.trust.Suggest(wkspName.Append(enc.NewKeywordComponent("KD")))
 		if signer == nil {
@@ -508,7 +512,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if err := a.installEncryptKey(a.sessionId, symKey); err != nil {
 				return nil, err
 			}
-			a.ivb = identitySigner.KeyName().Hash()
 
 			return nil, nil
 		}),
@@ -524,7 +527,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if err := a.installEncryptKey(sessionID, key); err != nil {
 				return nil, err
 			}
-			a.ivb = identitySigner.KeyName().Hash()
 			a.sessionId = sessionID
 			return nil, nil
 		}),
@@ -547,10 +549,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if len(refreshReqPrefix) > 0 {
 				_ = a.engine.DetachHandler(refreshReqPrefix)
 				client.WithdrawPrefix(refreshReqPrefix, nil)
-			}
-			if len(mlsRstReqPrefix) > 0 {
-				_ = a.engine.DetachHandler(mlsRstReqPrefix)
-				client.WithdrawPrefix(mlsRstReqPrefix, nil)
 			}
 
 			if err := client.Stop(); err != nil {
@@ -581,28 +579,64 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				return nil, err
 			}
 
-			_, err = client.Produce(ndn.ProduceArgs{
-				Name:    name,
-				Content: enc.Wire{jsutil.JsArrayToSlice(p[1])},
-			})
+			data := jsutil.JsArrayToSlice(p[1])
+			// A retry after a failed BlobFetch must reuse immutable signed Data.
+			if len(p) > 2 && p[2].Truthy() {
+				exists, err := hasFirstSegment(client.Store(), name)
+				if err != nil {
+					return nil, err
+				}
+				if exists {
+					stored, signer, err := signedObject(historyReader, name, nil, false)
+					if err != nil {
+						return nil, err
+					}
+					if signer != wkspName.String()+nodeName.String() || !bytes.Equal(stored.Join(), data) {
+						return nil, fmt.Errorf("conflicting stored object: %s", name)
+					}
+					return nil, nil
+				}
+			}
+			_, err = client.Produce(ndn.ProduceArgs{Name: name, Content: enc.Wire{data}})
 
 			return nil, err
 		}),
 
-		// consume(name: string): Promise<{ data: Uint8Array; name: string; }>;
+		// Optional signed reads return the verified workspace identity.
 		"consume": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			name, err := enc.NameFromStr(p[0].String())
 			if err != nil {
 				return nil, err
 			}
 
-			// Fetch the content from the network
 			ch := make(chan ndn.ConsumeState)
-			client.ConsumeExt(ndn.ConsumeExtArgs{
-				Name:     name,
-				TryStore: true,
+			args := ndn.ConsumeExtArgs{
+				Name: name, TryStore: true,
 				Callback: func(state ndn.ConsumeState) { ch <- state },
-			})
+			}
+			if len(p) > 1 && p[1].Type() == js.TypeString {
+				source, err := enc.NameFromStr(p[1].String())
+				if err != nil || !wkspName.IsPrefix(name) || len(name) <= len(wkspName)+1 {
+					return nil, fmt.Errorf("invalid project file name")
+				}
+				group := name.Prefix(len(wkspName) + 1)
+				if !group.IsPrefix(source) || len(source) < len(group)+2 || !source.At(-1).IsTimestamp() ||
+					!sharedObjectSuffix(name[len(group):]) {
+					return nil, fmt.Errorf("invalid project object source")
+				}
+				args.ForwardingHint = []enc.Name{source}
+			}
+			if len(p) > 2 && p[2].Type() == js.TypeString {
+				data, signer, err := signedObject(historyReader, name, args.ForwardingHint, p[2].String() == "header")
+				if history, ok := historyReader.(*historyExpiryClient); ok {
+					history.observeFetch(&args, err)
+				}
+				if err != nil {
+					return nil, err
+				}
+				return js.ValueOf(map[string]any{"name": name.String(), "data": jsutil.SliceToJsArray(data.Join()), "signer": signer}), nil
+			}
+			client.ConsumeExt(args)
 			state := <-ch
 			if err := state.Error(); err != nil {
 				return nil, err
@@ -699,91 +733,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			return nil, nil
 		}),
 
-		// set_on_mls_rst_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
-		"set_on_mls_rst_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			responderName, err := enc.NameFromStr(p[0].String())
-			if err != nil {
-				return nil, err
-			}
-			cb := p[1]
-			if cb.Type() != js.TypeFunction {
-				return nil, fmt.Errorf("MLS reset request callback must be a function")
-			}
-
-			if len(mlsRstReqPrefix) > 0 {
-				_ = a.engine.DetachHandler(mlsRstReqPrefix)
-				client.WithdrawPrefix(mlsRstReqPrefix, nil)
-			}
-
-			nextMlsRstReqPrefix := wkspName.
-				Append(enc.NewGenericComponent("root")).
-				Append(enc.NewKeywordComponent("MLS_RST_REQ")).
-				Append(responderName...)
-
-			mlsRstReqPrefix = nextMlsRstReqPrefix
-
-			if err := a.engine.AttachHandler(mlsRstReqPrefix, func(args ndn.InterestHandlerArgs) {
-				name := args.Interest.Name()
-
-				if len(name) < len(mlsRstReqPrefix)+2 {
-					log.Warn(nil, "Invalid MLS reset request name", "name", name)
-					return
-				}
-
-				requestId := name[len(mlsRstReqPrefix)].String()
-				requester := name[len(mlsRstReqPrefix)+1:].String()
-
-				go func() {
-					replyStatus := func(status string) {
-						signer := client.SuggestSigner(name)
-						if signer == nil {
-							log.Warn(nil, "No signer for MLS reset response", "name", name, "status", status)
-							return
-						}
-
-						data, err := spec.Spec{}.MakeData(
-							name,
-							&ndn.DataConfig{
-								Freshness: optional.Some(time.Second),
-							},
-							enc.Wire{[]byte(status)},
-							signer,
-						)
-						if err != nil {
-							log.Warn(nil, "Failed to make MLS reset response", "err", err, "status", status)
-							return
-						}
-
-						if err := args.Reply(data.Wire); err != nil {
-							log.Warn(nil, "Failed to reply to MLS reset request", "err", err, "status", status)
-						}
-					}
-
-					_, err := jsutil.Await(cb.Invoke(
-						js.ValueOf(requestId),
-						js.ValueOf(requester),
-					))
-					if err != nil {
-						log.Warn(nil, "MLS reset request callback failed", "err", err)
-						replyStatus("fail")
-						return
-					}
-
-					replyStatus("ok")
-				}()
-			}); err != nil {
-				return nil, err
-			}
-
-			client.AnnouncePrefix(ndn.Announcement{
-				Name:    mlsRstReqPrefix,
-				Expose:  true,
-				OnError: nil,
-			})
-
-			return nil, nil
-		}),
-
 		// send_refresh_req(name: string): Promise<"ok" | "fail">;
 		"send_refresh_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			name, err := enc.NameFromStr(p[0].String())
@@ -846,68 +795,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			return js.ValueOf(result.status), nil
 		}),
 
-		// send_mls_rst_req(name: string): Promise<"ok" | "fail">;
-		"send_mls_rst_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			name, err := enc.NameFromStr(p[0].String())
-			if err != nil {
-				return nil, err
-			}
-
-			type mlsResetResult struct {
-				status string
-				err    error
-			}
-			ch := make(chan mlsResetResult, 1)
-			client.ExpressR(ndn.ExpressRArgs{
-				Name: name,
-				Config: &ndn.InterestConfig{
-					MustBeFresh: true,
-					Lifetime:    optional.Some(5 * time.Second),
-				},
-				Retries: 2,
-				Callback: func(args ndn.ExpressCallbackArgs) {
-					if args.Result == ndn.InterestResultError {
-						ch <- mlsResetResult{err: fmt.Errorf("MLS reset request failed: %w", args.Error)}
-						return
-					}
-					if args.Result != ndn.InterestResultData {
-						ch <- mlsResetResult{err: fmt.Errorf("MLS reset request failed with result: %s", args.Result)}
-						return
-					}
-
-					client.ValidateExt(ndn.ValidateExtArgs{
-						Data:       args.Data,
-						RawData:    args.RawData,
-						SigCovered: args.SigCovered,
-						Callback: func(valid bool, err error) {
-							if !valid {
-								if err != nil {
-									ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response: %w", err)}
-								} else {
-									ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response")}
-								}
-								return
-							}
-
-							status := string(args.Data.Content().Join())
-							if status != "ok" && status != "fail" {
-								ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response status: %q", status)}
-								return
-							}
-
-							ch <- mlsResetResult{status: status}
-						},
-					})
-				},
-			})
-
-			result := <-ch
-			if result.err != nil {
-				return nil, result.err
-			}
-			return js.ValueOf(result.status), nil
-		}),
-
 		"get_history_failures": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			if observed, ok := historyReader.(*historyExpiryClient); ok {
 				return js.ValueOf(observed.fetchDiagnostics()), nil
@@ -930,7 +817,7 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 
 			publisher := p[3]
 			if saved := publisher.Get("state"); !saved.IsUndefined() {
-				stateWire, err = restorePublishState(stateWire, enc.Wire{jsutil.JsArrayToSlice(saved)})
+				stateWire, err = ndn_sync.RestorePublisher(stateWire, enc.Wire{jsutil.JsArrayToSlice(saved)})
 				if err != nil {
 					return nil, err
 				}
@@ -941,12 +828,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				Name:         nodeName,
 				InitialState: stateWire,
 				Unordered:    true,
-				OnStateChange: func(state enc.Wire) {
-					if _, err := jsutil.Await(p[2].Invoke(jsutil.SliceToJsArray(state.Join()))); err != nil {
-						log.Error(a, "Failed to persist SVS state", "err", err)
-					}
-				},
-
 				Svs: ndn_sync.SvSyncOpts{
 					Client:      client,
 					GroupPrefix: svsAloGroup,
@@ -964,8 +845,15 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				return nil, err
 			}
 
-			// Create JS API for SVS ALO
-			return a.SvsAloJs(client, svsAlo, publisher.Get("persist"))
+			checkpoint, err := ndn_sync.NewCheckpoint(stateWire, func(state enc.Wire) error {
+				_, err := jsutil.Await(p[2].Invoke(jsutil.SliceToJsArray(state.Join())))
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+			// ALO publishes through the wrapped client. Its subscriber needs the fetch diagnostics.
+			return a.SvsAloJs(historyReader, svsAlo, publisher.Get("persist"), checkpoint)
 		}),
 
 		// sign_and_pub_invitation(invitee: string): Promise<Uint8Array>;
@@ -1324,10 +1212,66 @@ func (a *App) setupOwner(wkspName enc.Name, identitySigner ndn.Signer) (ndn.Sign
 	return rootSigner, ownerSigner, nil
 }
 
+// Shared objects sit outside the writer’s SVS prefix.
+const objectUUID = `[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`
+
+var projectFileSuffix = regexp.MustCompile(`^/FILE/[A-Za-z0-9_-]{21}/v=[0-9]+$`)
+var epochCKSuffix = regexp.MustCompile(`^/CK/[a-f0-9]{32}/ENCRYPTED-BY/([a-f0-9]{2})+/v=[0-9]+$`)
+var ownerObjectSuffix = regexp.MustCompile(`^/(SNAPSHOT|CK-BATCH)/` + objectUUID + `/v=[0-9]+$`)
+
+func sharedObjectSuffix(suffix enc.Name) bool {
+	s := suffix.String()
+	return projectFileSuffix.MatchString(s) || epochCKSuffix.MatchString(s) || ownerObjectSuffix.MatchString(s)
+}
+
+func localProjectFile(store ndn.Store, group, name enc.Name) (bool, error) {
+	if len(group) == 0 || group.At(-1).String() == "root" || !group.IsPrefix(name) ||
+		len(name) <= len(group) || !name.At(-1).IsVersion() ||
+		!projectFileSuffix.MatchString(name[len(group):].String()) {
+		return false, fmt.Errorf("invalid project file name: %s", name)
+	}
+	return hasFirstSegment(store, name)
+}
+
+func hasFirstSegment(store ndn.Store, name enc.Name) (bool, error) {
+	packet, err := store.Get(name.Append(enc.NewSegmentComponent(0)), false)
+	return len(packet) != 0, err
+}
+
+// Ownly publishes named BlobFetch commands only after producing the object.
+// Check local availability before asking the repo to fetch from this writer.
+func namedBlobFetch(store ndn.Store, group, publisher, name enc.Name) (*spec_repo.BlobFetch, error) {
+	if !group.IsPrefix(publisher) || len(name) == 0 || !name.At(-1).IsVersion() {
+		return nil, fmt.Errorf("invalid BlobFetch name or publisher: %s", name)
+	}
+	fetch := &spec_repo.BlobFetch{Name: &spec.NameContainer{Name: name}}
+	var local bool
+	var err error
+	if publisher.IsPrefix(name) {
+		local, err = hasFirstSegment(store, name)
+	} else {
+		if group.IsPrefix(name) && (epochCKSuffix.MatchString(name[len(group):].String()) ||
+			ownerObjectSuffix.MatchString(name[len(group):].String())) {
+			local, err = hasFirstSegment(store, name)
+		} else {
+			local, err = localProjectFile(store, group, name)
+		}
+		fetch.ForwardingHint = &spec.NameContainer{Name: publisher}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !local {
+		return nil, fmt.Errorf("cannot serve BlobFetch locally: %s", name)
+	}
+	return fetch, nil
+}
+
 func (a *App) SvsAloJs(
 	client ndn.Client,
 	alo *ndn_sync.SvsALO,
-	persistPublishState js.Value,
+	persistPubState js.Value,
+	checkpoint *ndn_sync.Checkpoint,
 ) (api js.Value, err error) {
 	// List of SVS routes to announce
 	routes := []enc.Name{
@@ -1335,14 +1279,14 @@ func (a *App) SvsAloJs(
 		alo.DataPrefix(),
 	}
 
-	// Serialize publish checkpoints without waiting for the SDK receive loop.
+	// Serialize publisher state saves without waiting for the receive loop.
 	var publishMu sync.Mutex
 	publishLocked := func(content enc.Wire) (enc.Name, error) {
-		name, state, err := alo.Publish(content)
+		name, pubState, err := alo.Publish(content)
 		if err != nil {
 			return nil, err
 		}
-		_, err = jsutil.Await(persistPublishState.Invoke(jsutil.SliceToJsArray(state.Join())))
+		_, err = jsutil.Await(persistPubState.Invoke(jsutil.SliceToJsArray(pubState.Join())))
 		return name, err
 	}
 	publish := func(content enc.Wire) (enc.Name, error) {
@@ -1351,47 +1295,66 @@ func (a *App) SvsAloJs(
 		return publishLocked(content)
 	}
 
+	publishEncrypted := func(pub *tlv.Message) (any, error) {
+		// Serialize encryption and publication for this group.
+		publishMu.Lock()
+		defer publishMu.Unlock()
+		epub, err := a.encryptPub(pub, alo.SeqNo())
+		if err != nil {
+			return nil, err
+		}
+
+		name, err := publishLocked(epub.Encode())
+		if err != nil {
+			return nil, err
+		}
+
+		return js.ValueOf(name.String()), nil
+	}
+
 	// Wrap the SVS ALO instance in a JS API
 	var svsAloJs map[string]any
 	var retryPendingDecryptPubs func()
 	getRecoveryStatus := func() map[string]any {
 		return map[string]any{"pending": 0, "missing_sessions": []any{}, "received_at": 0}
 	}
-	// Keep completion hooks only for deferred MLS refs and synthetic snapshot entries.
+	// Keep local processing hooks only for deferred MLS refs and synthetic snapshot entries.
 	pubKey := func(pub ndn_sync.SvsPub) string {
 		return fmt.Sprintf("%s\x00%d\x00%d", pub.Publisher.String(), pub.BootTime, pub.SeqNum)
 	}
-	pubAcks := make(map[string][]func() error)
-	ackPub := func(pub ndn_sync.SvsPub) error {
+	pubMarks := make(map[string][]func() error)
+	markPub := func(pub ndn_sync.SvsPub) error {
 		key := pubKey(pub)
-		callbacks := pubAcks[key]
-		delete(pubAcks, key)
-		for i, ack := range callbacks {
-			if err := ack(); err != nil {
-				pubAcks[key] = append(pubAcks[key], callbacks[i:]...)
+		callbacks := pubMarks[key]
+		delete(pubMarks, key)
+		for i, mark := range callbacks {
+			if err := mark(); err != nil {
+				pubMarks[key] = append(pubMarks[key], callbacks[i:]...)
 				return err
 			}
 		}
 		return nil
 	}
-	ackHandled := func(pub ndn_sync.SvsPub) {
+	markHandled := func(pub ndn_sync.SvsPub) {
 		var err error
 		if pub.IsSnapshot {
-			err = ackPub(pub)
+			err = markPub(pub)
 		} else {
-			err = pub.Ack()
+			err = checkpoint.Mark(pub)
 		}
 		if err != nil {
-			log.Error(a, "Failed to acknowledge publication", "err", err)
+			log.Error(a, "Failed to record processed publication", "err", err)
 		}
 	}
 	started := false
 	stopped := false
 	routesAnnounced := false
 	svsAloJs = map[string]any{
-		"sync_prefix":         js.ValueOf(alo.SyncPrefix().String()),
-		"data_prefix":         js.ValueOf(alo.DataPrefix().String()),
-		"safe_stop_unstarted": js.ValueOf(true),
+		"sync_prefix":          js.ValueOf(alo.SyncPrefix().String()),
+		"data_prefix":          js.ValueOf(alo.DataPrefix().String()),
+		"safe_stop_unstarted":  js.ValueOf(true),
+		"file_forwarding_hint": js.ValueOf(fileForwardingHint),
+		"epoch_keys":           js.ValueOf(true),
 
 		// start(): Promise<void>;
 		"start": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
@@ -1436,7 +1399,7 @@ func (a *App) SvsAloJs(
 				return nil, nil
 			}
 			stopped = true
-			clear(pubAcks)
+			clear(pubMarks)
 
 			var stopErr error
 			if started {
@@ -1492,20 +1455,11 @@ func (a *App) SvsAloJs(
 				},
 			}
 
-			// Keep sequence-based IV selection inside the serialized publish operation.
-			publishMu.Lock()
-			defer publishMu.Unlock()
-			epub, err := a.encryptPub(pub, alo.SeqNo())
-			if err != nil {
-				return nil, err
-			}
+			return publishEncrypted(pub)
+		}),
 
-			name, err := publishLocked(epub.Encode())
-			if err != nil {
-				return nil, err
-			}
-
-			return js.ValueOf(name.String()), nil
+		"pub_object_ref": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			return publishEncrypted(&tlv.Message{ObjectRef: jsutil.JsArrayToSlice(p[0])})
 		}),
 
 		// pub_refresh_ping(requestId: string, requester: string, sentAt: string): Promise<string>;
@@ -1568,20 +1522,19 @@ func (a *App) SvsAloJs(
 		"pub_blob_fetch": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			// This message is special, in the sense that it is purely intended for repo.
 			// So subscribers will never see this message.
-			cmd := spec_repo.RepoCmd{
-				BlobFetch: &spec_repo.BlobFetch{},
-			}
+			var cmd spec_repo.RepoCmd
 			if !p[1].IsUndefined() { // encapsulate
 				// For now this only supports a single encapsulated Data
-				cmd.BlobFetch.Data = [][]byte{
-					jsutil.JsArrayToSlice(p[1]),
-				}
+				cmd.BlobFetch = &spec_repo.BlobFetch{Data: [][]byte{jsutil.JsArrayToSlice(p[1])}}
 			} else { // pointer only
 				blobName, err := enc.NameFromStr(p[0].String())
 				if err != nil {
 					return nil, err
 				}
-				cmd.BlobFetch.Name = &spec.NameContainer{Name: blobName}
+				cmd.BlobFetch, err = namedBlobFetch(client.Store(), alo.GroupPrefix(), alo.DataPrefix(), blobName)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			blobName, err := publish(cmd.Encode())
@@ -1705,8 +1658,8 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(name.String()), nil
 		}),
 
-		// A deferred MLS reference is acknowledged only after its consumer finishes.
-		"ack_publication": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+		// Record a deferred MLS reference in Ownly after its consumer finishes.
+		"mark_processed": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			if stopped {
 				return nil, fmt.Errorf("SVS instance has been stopped")
 			}
@@ -1714,7 +1667,7 @@ func (a *App) SvsAloJs(
 			if err != nil {
 				return nil, err
 			}
-			return nil, ackPub(ndn_sync.SvsPub{
+			return nil, markPub(ndn_sync.SvsPub{
 				Publisher: publisher,
 				BootTime:  uint64(p[0].Get("boot_time").Float()),
 				SeqNum:    uint64(p[0].Get("seq_num").Float()),
@@ -1733,6 +1686,7 @@ func (a *App) SvsAloJs(
 
 		// subscribe({
 		//   on_yjs_delta,
+		//   on_object_ref,
 		//   on_mls_kp_ref,
 		//   on_mls_welcome_ref,
 		//   on_mls_commit_ref,
@@ -1781,8 +1735,8 @@ func (a *App) SvsAloJs(
 					if now.Sub(pending.queuedAt) <= maxPendingDecryptAge {
 						kept = append(kept, pending)
 					} else if pending.pub.IsSnapshot {
-						// Leave SDK progress unacknowledged for recovery after reload.
-						delete(pubAcks, pubKey(pending.pub))
+						// Leave Ownly processing incomplete for recovery after reload.
+						delete(pubMarks, pubKey(pending.pub))
 					}
 				}
 				clear(pendingDecryptPubs[len(kept):])
@@ -1801,7 +1755,7 @@ func (a *App) SvsAloJs(
 				// Drop the oldest publication when the retry queue is full.
 				if len(pendingDecryptPubs) >= maxPendingDecryptPubs {
 					if pendingDecryptPubs[0].pub.IsSnapshot {
-						delete(pubAcks, pubKey(pendingDecryptPubs[0].pub))
+						delete(pubMarks, pubKey(pendingDecryptPubs[0].pub))
 					}
 					pendingDecryptPubs[0] = pendingDecryptPub{}
 					pendingDecryptPubs = pendingDecryptPubs[1:]
@@ -1819,23 +1773,25 @@ func (a *App) SvsAloJs(
 			// Send a list of publications to the JS callback
 			sendPub := func(pubs []ndn_sync.SvsPub) {
 				yjsDeltas := js.Global().Get("Array").New()
+				objectRefs := js.Global().Get("Array").New()
 				mlsKpRefs := js.Global().Get("Array").New()
 				mlsWelcomeRefs := js.Global().Get("Array").New()
 				mlsCommitRefs := js.Global().Get("Array").New()
 				refreshPings := js.Global().Get("Array").New()
 				refreshPongs := js.Global().Get("Array").New()
-				var yjsPubs, pingPubs, pongPubs []ndn_sync.SvsPub
+				var yjsPubs, objectPubs, pingPubs, pongPubs []ndn_sync.SvsPub
 
 				for _, pub := range pubs {
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
 					if err != nil {
 						// Non-message publications, such as repo commands, are ignored.
-						ackHandled(pub)
+						markHandled(pub)
 						continue
 					}
 
-					if pmsg.AeadBlock != nil {
-						// Yjs updates can be applied out of order. A missing older key
+					encrypted := pmsg.AeadBlock != nil
+					if encrypted {
+						// Encrypted updates can arrive out of order. A missing older key
 						// must not block recovery state encrypted with an available key.
 						sessionID := pmsg.AeadBlock.SessionID
 						if a.cipherForSession(sessionID) == nil {
@@ -1853,7 +1809,7 @@ func (a *App) SvsAloJs(
 					if !pub.IsSnapshot && (pmsg.MlsKeyPackage != nil ||
 						pmsg.MlsWelcome != nil || pmsg.MlsCommit != nil) {
 						key := pubKey(pub)
-						pubAcks[key] = append(pubAcks[key], pub.Ack)
+						pubMarks[key] = append(pubMarks[key], func() error { return checkpoint.Mark(pub) })
 					}
 
 					// All possible message type conversions listed here
@@ -1865,8 +1821,12 @@ func (a *App) SvsAloJs(
 							"binary": jsutil.SliceToJsArray(pmsg.YjsDelta.Binary),
 						}))
 
+					case encrypted && pmsg.ObjectRef != nil:
+						objectPubs = append(objectPubs, pub)
+						objectRefs.Call("push", jsutil.SliceToJsArray(pmsg.ObjectRef))
+
 					case pmsg.DSKRequest != nil:
-						ackHandled(pub) // Transient request; no retained application data.
+						markHandled(pub) // Transient request; no retained application data.
 						if pmsg.DSKRequest.Expiry < uint64(time.Now().Unix()) {
 							continue
 						}
@@ -1895,7 +1855,7 @@ func (a *App) SvsAloJs(
 						})
 
 					case pmsg.DSKACK != nil:
-						ackHandled(pub) // Transient request acknowledgement.
+						markHandled(pub) // Transient request acknowledgement.
 						if pmsg.DSKACK.X25519Peer == nil {
 							log.Warn(nil, "DSK ACK missing X25519 public key")
 							continue
@@ -1967,7 +1927,7 @@ func (a *App) SvsAloJs(
 						}))
 
 					default:
-						ackHandled(pub)
+						markHandled(pub)
 						// This will be logged even for BlobFetch commands, which is fine
 						// (can be fixed but avoid the extra parse that is unused)
 						// log.Warn(a, "Ignoring unknown message", "publisher", pub.Publisher)
@@ -1987,11 +1947,12 @@ func (a *App) SvsAloJs(
 						return
 					}
 					for _, pub := range handled {
-						ackHandled(pub)
+						markHandled(pub)
 					}
 				}
 
 				invokeBatch("on_yjs_delta", yjsDeltas, yjsPubs)
+				invokeBatch("on_object_ref", objectRefs, objectPubs)
 				invokeBatch("on_mls_kp_ref", mlsKpRefs, nil)
 				invokeBatch("on_mls_welcome_ref", mlsWelcomeRefs, nil)
 				invokeBatch("on_mls_commit_ref", mlsCommitRefs, nil)
@@ -2035,17 +1996,20 @@ func (a *App) SvsAloJs(
 					if err != nil {
 						panic(err) // we encode this, so this never happens
 					}
+					if history, ok := client.(*historyExpiryClient); ok {
+						history.clearCovered(alo.GroupPrefix(), pub.Coverage)
+					}
 
 					// MLS key transitions are published in plaintext. Process them before
 					// encrypted snapshot entries so their callbacks can install any session
 					// keys needed by the rest of this snapshot.
 					remaining := len(snapshot.Entries)
-					ackEntry := func() error {
+					markEntry := func() error {
 						if remaining > 0 {
 							remaining--
 						}
 						if remaining == 0 {
-							return pub.Ack()
+							return checkpoint.Mark(pub)
 						}
 						return nil
 					}
@@ -2061,7 +2025,7 @@ func (a *App) SvsAloJs(
 						}
 
 						key := pubKey(snapshotPub)
-						pubAcks[key] = append(pubAcks[key], ackEntry)
+						pubMarks[key] = append(pubMarks[key], markEntry)
 						msg, parseErr := tlv.ParseMessage(enc.NewWireView(entry.Content), true)
 						if parseErr == nil && (msg.MlsWelcome != nil || msg.MlsCommit != nil) {
 							mlsTransitionPubs = append(mlsTransitionPubs, snapshotPub)

@@ -36,8 +36,19 @@ export type IWkspStats = {
   mlsJoinAttempts?: number;
   mlsOwnerBootstrapped?: boolean;
   mlsKeys?: IMlsKey[];
-  /** Previous device identity replaced after local MLS state was lost. */
+  /** Workspace KEKs indexed by MLS group ID and epoch. */
+  objectKeks?: Record<string, string>;
+  /** Previous device awaiting replacement during MLS recovery or rejoin. */
   mlsRecoveryPreviousDeviceId?: string;
+  /** Retired MLS identities whose historical KeyPackages must be ignored. */
+  mlsReplacedDevices?: string[];
+  /** Unpublished MLS replies, keyed by the exact KeyPackage across retries. */
+  mlsPendingAdmissions?: Record<string, {
+    sessionId: string;
+    commit: string;
+    welcome: string;
+    replaced?: string;
+  }>;
   /** Member selected to help recover an owner device into MLS */
   ownerRecoveryHelper?: string;
   /** Time when this owner device requested member-assisted MLS recovery */
@@ -95,7 +106,12 @@ export type AwarenessLocalState = {
   };
 };
 
+/** The source is a routing hint only. A batch holds the named wrapping inside owner-signed Data. */
+export type NamedCK = { session: string; name: string; source?: string; batch?: string };
+
 export type IBlobVersion = {
+  /** Absent only on pre-encryption versions. */
+  key?: NamedCK;
   /** Name of the NDN object */
   name: string;
   /** Timestamp of version */

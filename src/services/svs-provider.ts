@@ -5,12 +5,13 @@ import * as utils from '@/utils';
 
 import type { AwarenessApi, SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub, SvsAloSub, MlsRefPub } from '@/services/ndn';
 import type { AwarenessLocalState } from '@/services/types';
+import { projectRevision, sharedBatchSuffix, sharedSnapshotSuffix } from './workspace-objects';
+import { snapshotId, type Announcement } from './workspace-snapshot';
 import type { ProjDb } from '@/services/database/proj_db';
 import { Bundler } from "@/utils/bundler.ts";
 
-/**
- * Yjs documents backed by an SVS sync group.
- */
+const objectRefPrefix = 'object-ref/';
+
 type MlsRefHandler = (pubs: MlsRefPub[]) => Promise<void>;
 
 export function describeYDoc(uuid: string, doc: Y.Doc) {
@@ -23,6 +24,7 @@ export function describeYDoc(uuid: string, doc: Y.Doc) {
   };
 }
 
+/** Yjs documents and object references backed by an SVS sync group. */
 export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
@@ -41,6 +43,8 @@ export class SvsProvider {
   private pendingMlsWelcomeRefs: MlsRefPub[] = [];
   private pendingMlsCommitRefs: MlsRefPub[] = [];
   private mlsDispatchTail: Promise<void> = Promise.resolve();
+  onObjectRef?: (refs?: Map<string, Announcement>) => void;
+  onProjectUpdate?: () => void;
   private subscribed = false;
   private started = false;
   private destroyed = false;
@@ -53,6 +57,7 @@ export class SvsProvider {
     private readonly db: ProjDb,
     private readonly wksp: WorkspaceAPI,
     public readonly svs: SvsAloApi,
+    private readonly project: string,
   ) {}
 
   public setMlsCallbacks(cb: {
@@ -83,10 +88,10 @@ export class SvsProvider {
     return run;
   }
 
-  private withMlsAcks(pubs: MlsRefPub[]): MlsRefPub[] {
+  private withMlsProgress(pubs: MlsRefPub[]): MlsRefPub[] {
     return pubs.map((pub) => ({
       ...pub,
-      ack: async () => { await this.svs.ack_publication?.(pub); },
+      markProcessed: async () => { await this.svs.mark_processed?.(pub); },
     }));
   }
 
@@ -125,7 +130,7 @@ export class SvsProvider {
   /** Create a provider whose local database is ready but whose SVS loop is paused. */
   public static async createPaused(wksp: WorkspaceAPI, project: string): Promise<SvsProvider> {
     const { db, svs } = await SvsProvider.createComponents(wksp, project);
-    return new SvsProvider(db, wksp, svs);
+    return new SvsProvider(db, wksp, svs, project);
   }
 
   /**
@@ -215,6 +220,27 @@ export class SvsProvider {
 
   private async startInternal(): Promise<void> {
     if (!this.subscribed) await this.svs.subscribe({
+      on_object_ref: async (refs) => {
+        // Commit the work before ALO records progress, even if the project is still opening.
+        const stored = new Map<string, Announcement>();
+        try {
+          for (const ref of refs) {
+            let entry: [string, Announcement];
+            try {
+              entry = utils.unbyteify(ref);
+            } catch (err) {
+              console.warn('Invalid object reference', err);
+              continue;
+            }
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            if (await this.storeObjectRef(...entry)) stored.set(...entry);
+          }
+        } finally {
+          // A later write failure must not strand the references already saved.
+          if (stored.size) this.onObjectRef?.(stored);
+        }
+      },
+
       on_yjs_delta: async (pubs) => {
         try {
           // Persist the updates to database
@@ -244,14 +270,16 @@ export class SvsProvider {
               }
             }, this);
           }
+          if (pubs.some((p) => p.uuid === 'root' || /^[A-Za-z0-9_-]{21}$/.test(p.uuid)))
+            this.onProjectUpdate?.();
         } catch (e) {
           console.error('Failed to apply update', e);
-          throw e; // Keep failed durable writes unacknowledged.
+          throw e; // Keep failed durable writes unprocessed.
         }
       },
 
       on_mls_kp_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsKpRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsKpRef(pub));
@@ -261,7 +289,7 @@ export class SvsProvider {
       },
 
       on_mls_welcome_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsWelcomeRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsWelcomeRef(pub));
@@ -271,7 +299,7 @@ export class SvsProvider {
       },
 
       on_mls_commit_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsCommitRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsCommitRef(pub));
@@ -292,6 +320,26 @@ export class SvsProvider {
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+  }
+
+  private async storeObjectRef(name: string, key: Announcement) {
+    if (typeof name !== 'string' || typeof key?.session !== 'string') return false;
+    await this.db.statePut(objectRefPrefix + name, utils.byteify(key));
+    return true;
+  }
+
+  public async pendingObjectRefs() {
+    const rows = await this.db.stateList(objectRefPrefix);
+    const refs = new Map<string, Announcement>();
+    for (const { type, state } of rows)
+      refs.set(type.slice(objectRefPrefix.length), utils.unbyteify<Announcement>(state));
+    return refs;
+  }
+
+  public async finishObjectRef(name: string, verified?: Announcement) {
+    // Keep the reference for peer SOS before retiring the pending fetch.
+    if (verified) await this.db.statePut('applied/' + name, utils.byteify([name, verified]));
+    await this.db.stateDelete(objectRefPrefix + name);
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
@@ -356,16 +404,18 @@ export class SvsProvider {
     return Y.mergeUpdatesV2(updates.map((update) => update.update));
   }
 
-  /**
-   * Republish the merged encrypted Yjs history of every persisted document in
-   * this SVS group.
-   */
+  /** Republish this group's merged Yjs updates and applied object references. */
   public async republishEncryptedState(): Promise<void> {
     const uuids = await this.db.updateListUUID();
     for (const uuid of uuids) {
+      if (uuid === snapshotId) continue;
       const merged = await this.exportDocSnapshot(uuid);
       if (!(merged instanceof Uint8Array) || merged.byteLength === 0) continue;
       await this.svs.pub_yjs_delta(uuid, merged);
+    }
+    for (const { type, state } of await this.db.stateList('applied/')) {
+      if (state.length > 1 && this.isSharedObject(type.slice('applied/'.length)))
+        await this.svs.pub_object_ref(state);
     }
   }
 
@@ -416,6 +466,24 @@ export class SvsProvider {
     return doc;
   }
 
+  /** A detached copy includes pending local edits without taking ownership of an open editor. */
+  public async copyDoc(uuid: string) {
+    const doc = new Y.Doc();
+    await this.readInto(doc, uuid);
+    const live = this.docs.get(uuid);
+    if (live) Y.applyUpdateV2(doc, Y.encodeStateAsUpdateV2(live));
+    return doc;
+  }
+
+  /** Persist and apply updates that have already been published without echoing them. */
+  public async mergeSnapshot(docs: Map<string, Uint8Array>) {
+    await this.persist([...docs].map(([uuid, update]) => ({ uuid, update })));
+    for (const [uuid, update] of docs) {
+      const doc = this.docs.get(uuid);
+      if (doc) Y.applyUpdateV2(doc, update, this);
+    }
+  }
+
   /**
    * Load updates from persistence into a document.
    *
@@ -440,25 +508,45 @@ export class SvsProvider {
    * @returns Name of the published blob
    */
   public async publishBlob(uuid: string, blob: Uint8Array): Promise<string> {
-    // Seems okay to use ms time as version for now.
-    const version = Date.now();
-
-    // Place all blobs under the data prefix.
-    const name = `${this.svs.data_prefix}/32=blob/${uuid}/v=${version}`;
-    await this.wksp.produce(name, blob);
-
-    // Publish name to sync group for repo to pick up
-    await this.svs.pub_blob_fetch(name, undefined);
-
+    const name = `${this.svs.data_prefix}/32=blob/${uuid}/v=${Date.now()}`;
+    await this.publishNamedBlob(name, blob);
     return name;
+  }
+
+  private isSharedObject(name: string) {
+    const base = this.wksp.group + '/' + this.project + '/';
+    if (!name.startsWith(base)) return false;
+    const suffix = name.slice(base.length);
+    return sharedSnapshotSuffix.test(suffix) ||
+      (this.project !== 'root' && (projectRevision.test(suffix) || sharedBatchSuffix.test(suffix))) ||
+      /^CK\/[a-f0-9]{32}\/ENCRYPTED-BY\/(?:[a-f0-9]{2})+\/v=[0-9]+$/.test(suffix);
+  }
+
+  public async publishNamedBlob(name: string, blob: Uint8Array, reuse = false) {
+    const shared = this.isSharedObject(name);
+    if (!shared && !name.startsWith(this.svs.data_prefix + '/')) {
+      throw new Error('Object is outside this Sync publisher or project file prefix');
+    }
+    // A cached pre-upgrade WASM would silently publish an unreachable file.
+    if (shared && !this.svs.epoch_keys) {
+      throw new Error('Encrypted publishing requires the updated Ownly WASM. Reload Ownly.');
+    }
+    await this.wksp.produce(name, blob, reuse);
+    await this.svs.pub_blob_fetch(name, undefined);
   }
 
   /**
    * Consume a blob object from the network.
    * Strictly speaking, this has nothing to do with SVS, it's a pure network operation.
    */
-  public async consumeBlob(name: string) {
-    return await this.wksp.consume(name);
+  public async consumeBlob(name: string, source?: string, mode?: 'signed' | 'header') {
+    try {
+      return await this.wksp.consume(name, undefined, mode);
+    } catch (err) {
+      // A peer may be online while the repo is offline or still fetching.
+      if (!source || !this.svs.file_forwarding_hint || !this.isSharedObject(name)) throw err;
+      return await this.wksp.consume(name, source, mode);
+    }
   }
 
   // Flush a doc's pending Yjs bundle to IndexedDB and SVS
