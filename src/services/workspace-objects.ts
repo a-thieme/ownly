@@ -1,5 +1,5 @@
 import type { SvsProvider } from './svs-provider';
-import type { IBlobVersion, IWkspStats, NamedCK } from './types';
+import type { FileCK, IBlobVersion, IWkspStats, NamedCK } from './types';
 import { byteify, fromHex, toHex, unbyteify } from '@/utils/url';
 
 // The NDN name is immutable across rewraps. Bind it and the logical target to
@@ -30,6 +30,7 @@ const epochName = /^((?:[a-f0-9]{2}){1,200}):(0|[1-9][0-9]{0,19})$/;
 const ckPattern = /^CK\/([a-f0-9]{32})\/ENCRYPTED-BY\/((?:[a-f0-9]{2})+)\/v=([0-9]+)$/;
 export const sharedBatchSuffix = new RegExp('^CK-BATCH/' + id + '/v=[0-9]+$');
 export type FileTarget = Target & { key: NamedCK };
+export type FileRevisionTarget = Target & { key: FileCK };
 export type BatchEntry = { uuid: string; name: string; id: string; wrapped: string };
 type Packet = { name: string; data: Uint8Array; signer?: string };
 
@@ -145,6 +146,17 @@ export class WorkspaceObjects {
     if (!match) return;
     if (key.name !== this.ckName(t, match[1], key.session)) throw new Error('Wrong CK session');
     return match[1];
+  }
+
+  fileSession(scope: string, key: FileCK) {
+    // The legacy explicit session is still checked against both name and header.
+    if (key.session !== undefined) return key.session;
+    const prefix = this.group + '/' + scope + '/';
+    if (typeof key.name !== 'string' || !key.name.startsWith(prefix)) return;
+    const match = ckPattern.exec(key.name.slice(prefix.length));
+    if (!match) return;
+    const session = match[2] + ':' + match[3];
+    if (epochName.test(session) && BigInt(match[3]) <= 0xffffffffffffffffn) return session;
   }
 
   private async epochCrypt(
@@ -311,11 +323,13 @@ export class WorkspaceObjects {
     }
   }
 
-  private evidence(kind: Purpose, t: Target, packet: Packet, original: NamedCK) {
+  private evidence(kind: Purpose, t: Target, packet: Packet, reference: FileCK) {
     const signer = this.verifyPacket(packet, t.name, kind === 'snapshot' ? this.owner : undefined);
     const { ckId, session, bytes } = unframe(packet.data);
-    if (original.batch || session !== original.session || ckId !== this.epochId(t, original))
-      throw new Error('Wrong CK locator');
+    const referencedSession = kind === 'file' ? this.fileSession(t.scope, reference) : reference.session;
+    if (reference.batch || session !== referencedSession) throw new Error('Wrong CK locator');
+    const original: NamedCK = { ...reference, session: referencedSession };
+    if (ckId !== this.epochId(t, original)) throw new Error('Wrong CK locator');
     if (kind === 'file') {
       if (!this.isFile(t)) throw new Error('Invalid project file target');
     } else if (!this.isSnapshot(t.scope, t.name)) throw new Error('Invalid snapshot name');
@@ -323,6 +337,7 @@ export class WorkspaceObjects {
       signer,
       ckId,
       bytes,
+      original,
       aad: [objectFormat, kind, t.scope, t.uuid, t.name, ckId, session],
     };
   }
@@ -332,11 +347,11 @@ export class WorkspaceObjects {
     kind: Purpose,
     t: Target,
     packet: Packet,
-    original: NamedCK,
+    reference: FileCK,
     use: (ck: Uint8Array, id: string, bytes: Uint8Array, aad: unknown[]) => Promise<T>,
     headerOnly = false,
   ) {
-    const { signer, ckId, bytes, aad } = this.evidence(kind, t, packet, original);
+    const { signer, ckId, bytes, aad, original } = this.evidence(kind, t, packet, reference);
     const attempt = async (key: NamedCK, alternate: boolean) => {
       const { ck, cache } = await this.unwrap(provider, kind, t, key, ckId, signer, alternate);
       try {
@@ -403,7 +418,7 @@ export class WorkspaceObjects {
     );
   }
 
-  async rewrap(provider: SvsProvider, t: FileTarget, session: string): Promise<BatchEntry> {
+  async rewrap(provider: SvsProvider, t: FileRevisionTarget, session: string): Promise<BatchEntry> {
     this.check(session);
     const packet = await provider.consumeBlob(t.name, t.key.source, 'header');
     return this.useKey(
@@ -456,8 +471,14 @@ export class WorkspaceObjects {
     for (;;) {
       const session = await this.session();
       try {
-        const ref = await this.publish(provider, 'file', scope, uuid, bytes, session);
-        return { ...ref, size: bytes.length, time: Date.now() };
+        const { name, key } = await this.publish(provider, 'file', scope, uuid, bytes, session);
+        const version: IBlobVersion = {
+          name,
+          key: { name: key.name, source: key.source },
+          size: bytes.length,
+          time: Date.now(),
+        };
+        return { version, session };
       } catch (err) {
         if (!this.active() || this.active() === session || this.metadata.revoked) throw err;
       }

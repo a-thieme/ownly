@@ -109,9 +109,12 @@ export type AwarenessLocalState = {
 /** The source is a routing hint only. A batch holds the named wrapping inside owner-signed Data. */
 export type NamedCK = { session: string; name: string; source?: string; batch?: string };
 
+/** The original file CK ADU name includes the session; older records also store it separately. */
+export type FileCK = Omit<NamedCK, 'session'> & { session?: string };
+
 export type IBlobVersion = {
   /** Absent only on pre-encryption versions. */
-  key?: NamedCK;
+  key?: FileCK;
   /** Name of the NDN object */
   name: string;
   /** Timestamp of version */

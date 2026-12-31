@@ -79,7 +79,9 @@ The writer generates a 32-byte CK and publishes its 60-byte AES-256-GCM wrapping
 
 The project directory uses each file’s document UUID as its key. If two devices independently create files at the same path, both files survive. The lowest UUID keeps the path and the other files get numbered suffixes such as `draft (conflict 1).txt`. Edits to the same file share its document and revision history.
 
-The Yjs `blobs` entry records the name, time, size and original CK reference with its session and serving prefix. A reader verifies the header against the reference, unwraps the CK, authenticates the payload and checks the size. The root database caches encrypted key material. If the session changes while uploading, the writer retries before adding the revision to Yjs.
+The Yjs `blobs` entry records the revision name, time, size and original CK reference. New entries carry the full wrapped CK object name in `key.name` and the writer’s serving prefix in `key.source`, with no separate `key.session`. Readers still accept older encrypted entries with an explicit `key.session` when it agrees with the CK name and signed header. Pre-encryption entries using the legacy `32=blob` name remain readable without a key reference. The root database caches encrypted key material. If the session changes while uploading, the writer retries before adding the revision to Yjs.
+
+Upgrade readers before enabling new writers. Older clients that require `key.session` cannot open new binary revisions, even if they have an owner replacement wrapping.
 
 ## Epoch keys and rotation
 
@@ -131,9 +133,9 @@ sequenceDiagram
 
 ### Finding a usable wrapping for a file revision
 
-The project Yjs directory selects the exact file revision. The signed cleartext header identifies the stable `CkId` and records `OriginalSession` (MLS group ID and epoch) for the original wrapping. Encode the IDs as bytes and the epoch as an integer. Authenticate these fields and the exact object name with the encrypted payload. If Yjs carries the original reference for prefetching, check it against the signed header. Never publish the raw CK.
+The project Yjs directory selects the exact file revision. The signed cleartext header identifies the stable `CkId` and records `OriginalSession` (MLS group ID and epoch) for the original wrapping. Encode the IDs as bytes and the epoch as an integer. Authenticate these fields and the exact object name with the encrypted payload. Before looking up a wrapping, the reader compares the original CK name’s CK ID, group ID and epoch against this header. Never publish the raw CK.
 
-For an individual wrapping, append `CK/<ck-id>/ENCRYPTED-BY/<mls-group-id>/v=<epoch>` to the object's Sync group prefix. For a batched replacement, follow the snapshot's batch reference and select the entry matching the exact file revision and CK ID. The epoch 7 file header stays unchanged in either case. Knowing epoch 8 alone cannot establish that a standalone wrapping exists for it. Reuse the same signed Data on retries.
+To use the original wrapping, the reader looks up the local KEK using the group ID and epoch from `key.name` and fetches the CK by that exact name if it is not cached. It authenticates the file payload and checks its size. For a batched replacement, follow the snapshot's batch reference and select the entry matching the exact file revision and CK ID. The epoch 7 file header stays unchanged in either case. Knowing epoch 8 alone cannot establish that a standalone wrapping exists for it. Reuse the same signed Data on retries.
 
 Readers fetch a project batch by exact name first, then retry with the owner's serving prefix from the snapshot. The batch must carry an owner signature.
 

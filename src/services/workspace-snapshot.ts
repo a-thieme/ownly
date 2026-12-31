@@ -3,7 +3,7 @@ import { byteify, unbyteify, fromHex } from '@/utils/url';
 import type { SvsProvider } from './svs-provider';
 import type { WorkspaceProjManager } from './workspace-proj';
 import type { IBlobVersion, IProjectFile, NamedCK } from './types';
-import type { FileTarget, BatchEntry } from './workspace-objects';
+import type { FileTarget, FileRevisionTarget, BatchEntry } from './workspace-objects';
 
 // Reserved for snapshot encryption, never published as a YDoc.
 export const snapshotId = 'ownly-snapshots-v3';
@@ -231,7 +231,7 @@ export class WorkspaceSnapshots {
       await save();
     }
     const docs = new Map<string, Uint8Array>();
-    const files: FileTarget[] = [];
+    const files: FileRevisionTarget[] = [];
     const capture = async (uuid: string) => {
       const doc = await provider.copyDoc(uuid);
       docs.set(uuid, Y.encodeStateAsUpdateV2(doc));
@@ -247,7 +247,7 @@ export class WorkspaceSnapshots {
         const doc = await capture(file.uuid);
         if (!file.is_blob) continue;
         const latest = doc.getArray<IBlobVersion>('blobs').get(0);
-        if (!latest?.key || latest.key.session === session) continue;
+        if (!latest?.key || objects.fileSession(scope, latest.key) === session) continue;
         files.push({ scope, uuid: file.uuid, name: latest.name, key: latest.key });
       }
     }
@@ -275,7 +275,7 @@ export class WorkspaceSnapshots {
   // Persist only sealed entries. Retries reuse the original names and ciphertext.
   private async rotate(
     group: Group,
-    files: FileTarget[],
+    files: FileRevisionTarget[],
     session: string,
     check: () => void,
     first: boolean,
