@@ -3,7 +3,9 @@ import { byteify, unbyteify, fromHex } from '@/utils/url';
 import type { SvsProvider } from './svs-provider';
 import type { WorkspaceProjManager } from './workspace-proj';
 import type { IBlobVersion, IProjectFile, NamedCK } from './types';
-import type { FileTarget, FileRevisionTarget, BatchEntry } from './workspace-objects';
+import type { FileTarget, Target, BatchEntry } from './workspace-objects';
+
+type CapturedFile = Target & { key?: NamedCK };
 
 // Reserved for snapshot encryption, never published as a YDoc.
 export const snapshotId = 'ownly-snapshots-v3';
@@ -231,7 +233,7 @@ export class WorkspaceSnapshots {
       await save();
     }
     const docs = new Map<string, Uint8Array>();
-    const files: FileRevisionTarget[] = [];
+    const files: CapturedFile[] = [];
     const capture = async (uuid: string) => {
       const doc = await provider.copyDoc(uuid);
       docs.set(uuid, Y.encodeStateAsUpdateV2(doc));
@@ -247,8 +249,10 @@ export class WorkspaceSnapshots {
         const doc = await capture(file.uuid);
         if (!file.is_blob) continue;
         const latest = doc.getArray<IBlobVersion>('blobs').get(0);
-        if (!latest?.key || objects.fileSession(scope, latest.key) === session) continue;
-        files.push({ scope, uuid: file.uuid, name: latest.name, key: latest.key });
+        if (!latest?.key) continue;
+        const key = objects.fileKey(scope, latest.key);
+        if (key?.session === session) continue;
+        files.push({ scope, uuid: file.uuid, name: latest.name, key });
       }
     }
     const fileKeys =
@@ -275,7 +279,7 @@ export class WorkspaceSnapshots {
   // Persist only sealed entries. Retries reuse the original names and ciphertext.
   private async rotate(
     group: Group,
-    files: FileRevisionTarget[],
+    files: CapturedFile[],
     session: string,
     check: () => void,
     first: boolean,
@@ -301,7 +305,8 @@ export class WorkspaceSnapshots {
     for (const file of files) {
       if (issued.has(file.name) || waiting.has(file.name)) continue;
       try {
-        pending.push(await objects.rewrap(provider, file, session));
+        if (!file.key) throw new Error('Wrong CK locator');
+        pending.push(await objects.rewrap(provider, { ...file, key: file.key }, session));
       } catch (err) {
         check();
         this.retryOwner(group);

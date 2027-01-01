@@ -521,30 +521,26 @@ export class WorkspaceProj {
       // Upload in parallel. Serialize the Yjs updates so each new revision
       // sees the previous commit, without closing a document used by a preview.
       for (;;) {
-        const { version, session } = await this.manager.objects.write(
-          this.provider,
-          this.uuid,
-          uuid,
-          bytes,
-        );
+        const version = await this.manager.objects.write(this.provider, this.uuid, uuid, bytes);
         const commit = this.blobCommit.then(async () => {
           const doc = await this.provider.copyDoc(uuid);
           checkTarget();
-          if (this.manager.objects.currentSession !== session) return false;
+          if (this.manager.objects.currentSession !== version.key.session) return false;
           const before = Y.encodeStateVector(doc);
-          doc.getArray<IBlobVersion>('blobs').unshift([version]);
+          const { name, source } = version.key;
+          doc.getArray<IBlobVersion>('blobs').unshift([{ ...version, key: { name, source } }]);
           const update = Y.encodeStateAsUpdateV2(doc, before);
           await this.provider.svs.pub_yjs_delta(uuid, update);
           await this.provider.mergeSnapshot(new Map([[uuid, update]]));
           checkTarget();
           if (!meta) {
-            if (this.manager.objects.currentSession !== session) return false;
+            if (this.manager.objects.currentSession !== version.key.session) return false;
             meta = { uuid, path, is_blob: true };
             this.fileMap.set(uuid, meta);
             await this.provider.flushDoc('root');
           }
           // A rotation during publication may have captured the previous revision.
-          return this.manager.objects.currentSession === session;
+          return this.manager.objects.currentSession === version.key.session;
         });
         this.blobCommit = commit.then(() => {}, () => {});
         if (await commit) return;

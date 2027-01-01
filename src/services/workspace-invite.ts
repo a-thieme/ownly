@@ -549,7 +549,7 @@ export class WorkspaceInviteManager {
 
     await this.api.set_encrypt_key(sessionId, key);
 
-    // Retain read keys across group resets so the owner can rewrap live files.
+    // Retain read keys across group resets so the owner can encrypt live file CKs with the new KEK.
     (this.wsmeta.objectKeks ??= {})[sessionId] = utils.toHex(kek);
     kek.fill(0);
     const hex = utils.toHex(key);
