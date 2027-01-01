@@ -106,12 +106,12 @@ export type AwarenessLocalState = {
   };
 };
 
-/** The source is a routing hint only. A batch holds the named wrapping inside owner-signed Data. */
+/** The source is a routing hint only. A batch holds file CKs encrypted with the workspace KEK in owner-signed Data. */
 export type NamedCK = { session: string; name: string; source?: string; batch?: string };
 
 export type IBlobVersion = {
-  /** Absent only on pre-encryption versions. */
-  key?: NamedCK;
+  /** Absent on pre-encryption versions. The CK name supersedes any legacy session field. */
+  key?: Pick<NamedCK, 'name' | 'source' | 'batch'>;
   /** Name of the NDN object */
   name: string;
   /** Timestamp of version */

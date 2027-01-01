@@ -527,7 +527,8 @@ export class WorkspaceProj {
           checkTarget();
           if (this.manager.objects.currentSession !== version.key.session) return false;
           const before = Y.encodeStateVector(doc);
-          doc.getArray<IBlobVersion>('blobs').unshift([version]);
+          const { name, source } = version.key;
+          doc.getArray<IBlobVersion>('blobs').unshift([{ ...version, key: { name, source } }]);
           const update = Y.encodeStateAsUpdateV2(doc, before);
           await this.provider.svs.pub_yjs_delta(uuid, update);
           await this.provider.mergeSnapshot(new Map([[uuid, update]]));

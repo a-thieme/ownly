@@ -2,8 +2,8 @@ import type { SvsProvider } from './svs-provider';
 import type { IBlobVersion, IWkspStats, NamedCK } from './types';
 import { byteify, fromHex, toHex, unbyteify } from '@/utils/url';
 
-// The NDN name is immutable across rewraps. Bind it and the logical target to
-// both seals. The original session stays in the file header across rotations.
+// Bind the immutable NDN name and logical target to both the encrypted object
+// and its encrypted CK. The original session stays in the file header across rotations.
 export type Target = { scope: string; uuid: string; name: string };
 type Purpose = 'snapshot' | 'file';
 const id = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
@@ -138,13 +138,26 @@ export class WorkspaceObjects {
     );
   }
 
+  private matchCKName(scope: string, name: string) {
+    const prefix = this.group + '/' + scope + '/';
+    if (typeof name === 'string' && name.startsWith(prefix))
+      return ckPattern.exec(name.slice(prefix.length));
+  }
+
   private epochId(t: Target, key: NamedCK) {
-    const prefix = this.group + '/' + t.scope + '/';
-    if (!key.name.startsWith(prefix)) return;
-    const match = ckPattern.exec(key.name.slice(prefix.length));
+    const match = this.matchCKName(t.scope, key.name);
     if (!match) return;
     if (key.name !== this.ckName(t, match[1], key.session)) throw new Error('Wrong CK session');
     return match[1];
+  }
+
+  fileKey(scope: string, key: IBlobVersion['key']): NamedCK | undefined {
+    if (!key) return;
+    const match = this.matchCKName(scope, key.name);
+    if (!match) return;
+    const session = match[2] + ':' + match[3];
+    if (epochName.test(session) && BigInt(match[3]) <= 0xffffffffffffffffn)
+      return { ...key, session };
   }
 
   private async epochCrypt(
@@ -341,8 +354,8 @@ export class WorkspaceObjects {
       const { ck, cache } = await this.unwrap(provider, kind, t, key, ckId, signer, alternate);
       try {
         if (headerOnly && alternate) {
-          // An alternate wrapping has no locator in the original header.
-          // Authenticate the complete revision before issuing another wrapping.
+          // The file header does not identify the replacement CK Data.
+          // Authenticate the full revision before encrypting its CK with another KEK.
           const full = await provider.consumeBlob(t.name, original.source, 'signed');
           const proof = this.evidence(kind, t, full, original);
           if (proof.signer !== signer || proof.ckId !== ckId)
@@ -359,7 +372,7 @@ export class WorkspaceObjects {
     if (kind === 'snapshot') return attempt(original, false);
     let lastError: unknown = new Error('No file key for this version. Request an owner snapshot.');
     // A previously verified replacement can outlive the original publisher.
-    // Prefer it for reads. Rewrapping can use the original signed header alone.
+    // Prefer it for reads. Original CK rotation uses the file header from segment zero.
     const slot = 'file-ck/' + t.name;
     let known: Uint8Array | undefined;
     const sessions = Object.keys(this.metadata.objectKeks ?? {}).reverse();
@@ -472,7 +485,9 @@ export class WorkspaceObjects {
     const packet = await provider.consumeBlob(name, key?.source, key ? 'signed' : undefined);
     if (packet.name !== name) throw new Error('Wrong binary object');
     if (!key) return packet.data;
-    const bytes = await this.useKey(provider, 'file', t, packet, key, (ck, _, data, aad) =>
+    const original = this.fileKey(scope, key);
+    if (!original) throw new Error('Wrong CK locator');
+    const bytes = await this.useKey(provider, 'file', t, packet, original, (ck, _, data, aad) =>
       aes(ck, aad, data, true),
     );
     if (bytes.length !== file.size) throw new Error('Incorrect file size');

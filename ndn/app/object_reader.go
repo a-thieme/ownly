@@ -62,8 +62,8 @@ func signedSegment(client ndn.Client, name enc.Name, hints []enc.Name) (ndn.Data
 	}
 }
 
-// A rewrap only needs the signed header in segment zero. For complete reads,
-// bound in-flight requests and never allocate based on an unchecked final ID.
+// CK rotation reads the file header from segment zero.
+// For complete reads, bound in-flight requests and never allocate based on an unchecked final ID.
 func signedObject(client ndn.Client, name enc.Name, hints []enc.Name, header bool) (enc.Wire, string, error) {
 	if len(name) == 0 || !name.At(-1).IsVersion() {
 		return nil, "", ndn.ErrProtocol

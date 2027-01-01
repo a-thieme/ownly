@@ -174,7 +174,7 @@ operations may already be visible.
 | Mechanism | What it supplies | Limit |
 | --- | --- | --- |
 | History snapshot | A publisher's history for a particular Sync group and boot. ALO supplies the covered sequence range. | [Ownly](../ndn/app/workspace.go) marks that range only after handling all delivered entries. Boot Sync has no history snapshots. |
-| MLS admission | The master owner announces [encrypted snapshots](./workspace-objects.md#snapshot-contents-and-recovery) for root and each project. Project snapshots reference wrapped keys for binary revisions. | Each snapshot covers the state available to the owner. File bytes and key batches are fetched separately. |
+| MLS admission | The master owner announces [encrypted snapshots](./workspace-objects.md#snapshot-contents-and-recovery) for root and each project. Project snapshots reference file CKs encrypted with the workspace epoch KEK. | Each snapshot covers the state available to the owner. File bytes and key batches are fetched separately. |
 | SOS | The master publishes fresh snapshots. Other responders republish merged Yjs updates and applied snapshot and file-key references for groups they follow. | SOS leaves the epoch unchanged. It can restore content without clearing the original Sync gap. |
 | Repository | Retained publications, snapshots and separately fetched blobs. | A stored reference cannot supply an unavailable blob. The repository cannot issue a Welcome. |
 | History log | Evidence that an exact signed packet existed during certificate validity. | The reader still needs the packet. See [history verification](./history-verification.md). |
