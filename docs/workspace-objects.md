@@ -81,8 +81,6 @@ The project directory uses each file’s document UUID as its key. If two device
 
 The Yjs `blobs` entry records the revision name, time, size and original CK reference. New entries carry the exact CK object name in `key.name` and the writer’s serving prefix in `key.source` as a routing hint, with no separate `key.session`. Readers ignore any legacy `key.session` and use the CK name, checking its CK ID, group ID and epoch against the file header before any CK or cache lookup. Pre-encryption entries using the legacy `32=blob` name remain readable without a key reference. The root database caches encrypted key material. If the session changes while uploading, the writer retries before adding the revision to Yjs.
 
-All clients upgrade automatically; no migration of stored records is needed. A client still on the older reader cannot open a new binary revision without `key.session`, even if the owner has published the CK encrypted with a newer epoch KEK.
-
 ## Epoch keys and rotation
 
 ### One workspace KEK per MLS epoch
