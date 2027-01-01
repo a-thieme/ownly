@@ -6,7 +6,7 @@ The owner joins root and all projects in the background, including projects disc
 
 Ownly borrows named keys from [NDN NAC](https://named-data.net/publications/zhang2018nac/). [NAC v2](https://docs.named-data.net/NAC/latest/spec.html) allows distinct CK and access-manager prefixes. Encrypted content points to a CK prefix, and the encrypted CK name includes the full KEK name after `ENCRYPTED-BY`. The file, CK and KEK need not all have the same immediate prefix.
 
-Ownly uses a distinct wire format. The file header identifies the CK ID and the MLS session whose workspace KEK encrypted the original file CK. Members derive the KEK locally from MLS. Project subscriptions control retrieval while workspace membership controls access.
+Ownly uses a distinct wire format. Project subscriptions control retrieval while workspace membership controls access.
 
 ## Names and routing
 
@@ -75,11 +75,11 @@ The master owner separately retries incomplete rotations after 30 seconds, on pr
 
 ## Publishing and reading a file
 
-The writer generates a 32-byte CK, encrypts the file with that CK and encrypts the CK with the workspace epoch KEK. Both operations use AES-256-GCM with a random 12-byte IV followed by ciphertext and a 16-byte tag, so the encrypted CK is 60 bytes. The v3 file Data content begins with a cleartext NDN TLV file header (`0x80`) containing the 16-byte CK ID (`0x82`), MLS group ID bytes (`0x84`) and epoch as a non-negative integer (`0x86`). The file payload’s authenticated data binds the role, scope, document ID, exact revision name, CK ID and session. Encrypting the CK with a new epoch KEK does not change the file Data.
+The writer generates a 32-byte CK, encrypts the file with that CK and encrypts the CK with the workspace epoch KEK. Never publish the raw CK. Both operations use AES-256-GCM with a random 12-byte IV followed by ciphertext and a 16-byte tag, so the encrypted CK is 60 bytes. The v3 file Data content begins with a cleartext NDN TLV file header (`0x80`) containing the 16-byte CK ID (`0x82`), MLS group ID bytes (`0x84`) and epoch as a non-negative integer (`0x86`). The file payload’s authenticated data binds the role, scope, document ID, exact revision name, CK ID and session. Encrypting the CK with a new epoch KEK does not change the file Data.
 
 The project directory uses each file’s document UUID as its key. If two devices independently create files at the same path, both files survive. The lowest UUID keeps the path and the other files get numbered suffixes such as `draft (conflict 1).txt`. Edits to the same file share its document and revision history.
 
-The Yjs `blobs` entry records the revision name, time, size and original CK reference. New entries carry the exact CK object name in `key.name` and the writer’s serving prefix in `key.source` as a routing hint, with no separate `key.session`. Readers ignore any legacy `key.session` and use the CK name, checking its CK ID, group ID and epoch against the file header before any CK or cache lookup. Pre-encryption entries using the legacy `32=blob` name remain readable without a key reference. The root database caches encrypted key material. If the session changes while uploading, the writer retries before adding the revision to Yjs.
+The Yjs `blobs` entry records the revision name, time, size and original CK reference. New entries carry the exact CK object name in `key.name` and the writer’s serving prefix in `key.source` as a routing hint, with no separate `key.session`. Readers ignore any legacy `key.session` and use the CK name, checking its CK ID, group ID and epoch against the file header before any CK or cache lookup. Pre-encryption entries using the legacy `32=blob` name remain readable without a key reference. The root database caches encrypted key material. A writer can publish new revisions as soon as it installs the epoch. If the session changes while uploading, the writer retries under the new epoch before adding the revision to Yjs.
 
 ## Epoch keys and rotation
 
@@ -96,7 +96,7 @@ Use the MLS group ID and epoch together, as in Ownly’s existing session ID. A 
 | Encrypted CK Data | `/wksp/P1/CK/c1/ENCRYPTED-BY/abcd1234/v=7` |
 | Local KEK lookup within the workspace | `(abcd1234, 7)` |
 
-The two components after `ENCRYPTED-BY` identify the locally derived KEK. No Interest, BlobFetch or owner publication is needed for the KEK. An individually published CK encrypted with the epoch KEK remains signed, fetchable Data. Carry its serving prefix separately for direct retrieval. A writer can publish new versions as soon as it installs the epoch. If the local epoch changes during publication, retry under the new epoch before announcing the revision.
+The two components after `ENCRYPTED-BY` identify the locally derived KEK. No Interest, BlobFetch or owner publication is needed for the KEK. An individually published CK encrypted with the epoch KEK remains signed, fetchable Data. Carry its serving prefix separately for direct retrieval.
 
 ### Hybrid CK publication
 
@@ -131,9 +131,7 @@ sequenceDiagram
 
 ### Finding a usable CK for a file revision
 
-The project Yjs directory selects the exact file revision. The reader independently compares the original CK name’s CK ID, group ID and epoch with `CkId` and `OriginalSession` in the file header before any CK lookup or cache access. Never publish the raw CK.
-
-To use the original CK, the reader uses the group ID and epoch from `key.name` to find the local KEK and fetches the encrypted CK by that exact name if it is not cached. It decrypts and authenticates the CK with the KEK, then decrypts and authenticates the file payload with the CK and checks the file size. For a batched replacement, follow the snapshot's batch reference and select the entry matching the exact file revision and CK ID. The epoch 7 file header stays unchanged in either case. Knowing epoch 8 alone cannot establish that standalone CK Data exists for it. Reuse the same signed Data on retries.
+To use the original CK, the reader finds the local KEK for the group ID and epoch in the CK name and fetches the encrypted CK by that exact name if it is not cached. It decrypts and authenticates the CK with the KEK, then decrypts and authenticates the file payload with the CK and checks the file size. For a batched replacement, follow the snapshot's batch reference and select the entry matching the exact file revision and CK ID.
 
 Readers fetch a project batch by exact name first, then retry with the owner's serving prefix from the snapshot. The batch must carry an owner signature.
 
